@@ -1,0 +1,815 @@
+// Copyright 2026 Hopsworks AB
+// SPDX-License-Identifier: Apache-2.0
+
+//! HTTP transport to one REST server.
+//!
+//! Connections stay open between calls, the login goes with every request, and a request has a
+//! deadline that runs from connecting to the last byte of the reply. A request is sent once:
+//! `Failure` says whether it could have reached the server, which is what decides if sending it
+//! again is safe.
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use ureq::config::Config;
+use ureq::http::Uri;
+use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
+
+/// Largest reply read, in bytes. A reply is held in memory whole.
+const REPLY_LIMIT: u64 = 1 << 30;
+
+/// How long a wait for input lasts before the interrupt check is asked again.
+const INTERRUPT_CHECK: Duration = Duration::from_millis(100);
+
+const CA_AS_SERVER: &str = ": the server's own certificate is a CA certificate, as a self-signed \
+    one from `openssl req -x509` is by default. Give the server a leaf certificate, one with \
+    basicConstraints CA:FALSE";
+
+#[derive(Debug)]
+pub enum Failure {
+    /// No connection was made, so nothing was sent.
+    NotConnected(String),
+    /// The request was sent, or partly sent, and no complete reply was read.
+    NoReply(String),
+    /// The interrupt check said to stop waiting.
+    Interrupted,
+    /// A reply with a status other than 200, and its body.
+    Status(u16, Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Method {
+    Get,
+    Post,
+    Delete,
+}
+
+pub struct Options<'a> {
+    /// User name and password of the MySQL user, sent as HTTP Basic with every request.
+    pub credentials: Option<(&'a str, &'a str)>,
+    /// Certificate authorities to verify the server against, as PEM. Without it, the Mozilla
+    /// root certificates built into the library.
+    pub ca_pem: Option<&'a [u8]>,
+    pub verify: bool,
+    /// Default deadline of a request.
+    pub timeout: Duration,
+    /// Most rows in one batch request.
+    pub batch_rows: usize,
+    /// Size in bytes at which a batch request is closed. One row larger than this is sent alone.
+    pub batch_bytes: usize,
+    /// Most idle connections kept open.
+    pub max_idle: usize,
+    /// Asked every `INTERRUPT_CHECK` while a request waits for input; true stops the wait.
+    pub interrupted: fn() -> bool,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    pub(crate) base: String,
+    authorization: Option<String>,
+    pub(crate) timeout: Duration,
+    pub(crate) batch_rows: usize,
+    pub(crate) batch_bytes: usize,
+}
+
+impl Client {
+    /// `base_url` ends with the API version, as `https://host:4406/0.1.0`.
+    pub fn new(base_url: &str, options: Options) -> Result<Self, String> {
+        let authorization = match options.credentials {
+            Some((user, _)) if user.is_empty() || user.contains(':') => {
+                return Err("a user name is not empty and holds no colon".to_string());
+            }
+            Some((user, password)) => Some(format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+            )),
+            None => None,
+        };
+        if options.batch_rows == 0 {
+            return Err("a batch holds at least one row".to_string());
+        }
+        let mut tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .disable_verification(!options.verify);
+        if let (true, Some(pem)) = (options.verify, options.ca_pem) {
+            let certificates: Vec<_> = ureq::tls::parse_pem(pem)
+                .filter_map(|item| match item {
+                    Ok(PemItem::Certificate(certificate)) => Some(certificate),
+                    _ => None,
+                })
+                .collect();
+            if certificates.is_empty() {
+                return Err("the CA file holds no certificate".to_string());
+            }
+            tls = tls.root_certs(RootCerts::new_with_certs(&certificates));
+        }
+        let max_idle = options.max_idle.max(1);
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            // A redirect is answered as the status it is: the login goes to no other address.
+            .max_redirects(0)
+            // No proxy from the environment either, for the same reason.
+            .proxy(None)
+            .max_idle_connections_per_host(max_idle)
+            .max_idle_connections(max_idle)
+            .tls_config(tls.build())
+            .build();
+        let connecting = Connecting {
+            connector: DefaultConnector::new(),
+            resolver: DefaultResolver::default(),
+            interrupted: options.interrupted,
+        };
+        Ok(Client {
+            agent: ureq::Agent::with_parts(config, connecting, OnConnect),
+            base: base_url.trim_end_matches('/').to_string(),
+            authorization,
+            timeout: options.timeout,
+            batch_rows: options.batch_rows,
+            batch_bytes: options.batch_bytes,
+        })
+    }
+
+    /// Sends one request and returns the body of a 200 reply. `path` starts with a slash and
+    /// follows the API version. `deadline` bounds the whole call.
+    pub fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: &[u8],
+        deadline: Duration,
+    ) -> Result<Vec<u8>, Failure> {
+        let url = format!("{}{path}", self.base);
+        let sent = match method {
+            Method::Get => self.prepare(self.agent.get(&url), deadline).call(),
+            Method::Post => self
+                .prepare(self.agent.post(&url), deadline)
+                .header("Content-Type", "application/json")
+                .send(body),
+            Method::Delete => self
+                .prepare(self.agent.delete(&url), deadline)
+                .force_send_body()
+                .header("Content-Type", "application/json")
+                .send(body),
+        };
+        let mut response = sent.map_err(failure)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(REPLY_LIMIT)
+            .read_to_vec()
+            .map_err(failure)?;
+        if status == 200 {
+            Ok(body)
+        } else {
+            Err(Failure::Status(status, body))
+        }
+    }
+
+    fn prepare<B>(
+        &self,
+        request: ureq::RequestBuilder<B>,
+        deadline: Duration,
+    ) -> ureq::RequestBuilder<B> {
+        // The server compresses a large reply for a client that accepts it; this reads none.
+        let mut request = request.header("Accept-Encoding", "identity");
+        if let Some(authorization) = &self.authorization {
+            request = request.header("Authorization", authorization);
+        }
+        request.config().timeout_global(Some(deadline)).build()
+    }
+}
+
+fn failure(error: ureq::Error) -> Failure {
+    match error {
+        ureq::Error::Other(inner) if inner.is::<NotConnected>() => {
+            Failure::NotConnected(inner.to_string())
+        }
+        ureq::Error::Other(inner) if inner.is::<Interrupted>() => Failure::Interrupted,
+        // The address could not be used at all.
+        ureq::Error::BadUri(_) | ureq::Error::Http(_) => Failure::NotConnected(error.to_string()),
+        other => Failure::NoReply(other.to_string()),
+    }
+}
+
+/// Why `Connecting` produced no connection.
+#[derive(Debug)]
+struct NotConnected(String);
+
+impl fmt::Display for NotConnected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotConnected {}
+
+#[derive(Debug)]
+struct Interrupted;
+
+impl fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the wait for the reply was interrupted")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// The agent's resolver, which looks nothing up and leaves the lookup to `Connecting`.
+///
+/// ureq asks its resolver on every call, before it looks in its pool, and with a deadline set
+/// the default resolver starts a thread for each lookup. A call on a pooled connection needs
+/// neither.
+#[derive(Debug)]
+struct OnConnect;
+
+impl Resolver for OnConnect {
+    fn resolve(
+        &self,
+        _uri: &Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        Ok(self.empty())
+    }
+}
+
+/// ureq's connector with the host lookup in front of it.
+///
+/// ureq calls it only for a new connection, and it returns once TCP and TLS are set up. Every
+/// error from here therefore means that no byte of the request left, and is marked so.
+#[derive(Debug)]
+struct Connecting {
+    connector: DefaultConnector,
+    resolver: DefaultResolver,
+    interrupted: fn() -> bool,
+}
+
+impl Connector<()> for Connecting {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let connected = self
+            .resolver
+            .resolve(details.uri, details.config, details.timeout)
+            .and_then(|addrs| {
+                let looked_up = ConnectionDetails {
+                    addrs,
+                    now: (details.current_time)(),
+                    resolver: &self.resolver,
+                    uri: details.uri,
+                    config: details.config,
+                    request_level: details.request_level,
+                    timeout: details.timeout,
+                    current_time: details.current_time.clone(),
+                    run_connector: details.run_connector.clone(),
+                    register_shutdown: details.register_shutdown.clone(),
+                };
+                self.connector.connect(&looked_up, chained)
+            });
+        match connected {
+            Ok(transport) => Ok(transport.map(|inner| {
+                Box::new(Observed {
+                    inner,
+                    interrupted: self.interrupted,
+                }) as Box<dyn Transport>
+            })),
+            Err(error) => {
+                let mut reason = error.to_string();
+                // How the TLS library names the refusal of a server certificate that is a CA.
+                if reason.contains("CaUsedAsEndEntity") {
+                    reason.push_str(CA_AS_SERVER);
+                }
+                Err(ureq::Error::Other(Box::new(NotConnected(reason))))
+            }
+        }
+    }
+}
+
+/// A connection whose wait for input stops when `interrupted` says so.
+#[derive(Debug)]
+struct Observed {
+    inner: Box<dyn Transport>,
+    interrupted: fn() -> bool,
+}
+
+impl Transport for Observed {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    /// Waits in slices of `INTERRUPT_CHECK`, asking `interrupted` between them. A read that
+    /// times out leaves the connection as it was, so the next slice goes on with it.
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let timeout = timeout.for_read();
+        let deadline = (!timeout.after.is_not_happening()).then(|| Instant::now() + *timeout.after);
+        loop {
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let slice = NextTimeout {
+                after: left
+                    .map_or(INTERRUPT_CHECK, |l| l.min(INTERRUPT_CHECK))
+                    .into(),
+                per_read: None,
+                ..timeout
+            };
+            match self.inner.await_input(slice) {
+                Err(ureq::Error::Timeout(_)) if left.is_none_or(|l| l > INTERRUPT_CHECK) => {
+                    if (self.interrupted)() {
+                        return Err(ureq::Error::Other(Box::new(Interrupted)));
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    //! A server on a local port that answers from a list of replies and keeps what it was sent.
+
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Debug, Default)]
+    pub struct Request {
+        /// The request line, as `POST /0.1.0/batch HTTP/1.1`.
+        pub line: String,
+        /// Header lines in lower case.
+        pub headers: Vec<String>,
+        pub body: String,
+    }
+
+    impl Request {
+        pub fn json(&self) -> serde_json::Value {
+            serde_json::from_str(&self.body).unwrap()
+        }
+    }
+
+    pub enum Reply {
+        Status(u16, String),
+        /// Read the request, then close the connection without a word.
+        Hangup,
+        /// Answer after this long.
+        Slow(Duration, u16, String),
+    }
+
+    pub fn ok(body: &str) -> Reply {
+        Reply::Status(200, body.to_string())
+    }
+
+    pub struct Server {
+        pub port: u16,
+        pub requests: Arc<Mutex<Vec<Request>>>,
+        pub connections: Arc<AtomicUsize>,
+    }
+
+    impl Server {
+        /// Answers one request per reply, in order, over as many connections as the client opens.
+        pub fn start(replies: Vec<Reply>) -> Server {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let connections = Arc::new(AtomicUsize::new(0));
+            let (seen, accepted) = (Arc::clone(&requests), Arc::clone(&connections));
+            std::thread::spawn(move || {
+                let mut replies = replies.into_iter();
+                for stream in listener.incoming().flatten() {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(stream);
+                    while let Some(request) = read_request(&mut reader) {
+                        seen.lock().unwrap().push(request);
+                        let (status, body) = match replies.next() {
+                            Some(Reply::Status(status, body)) => (status, body),
+                            Some(Reply::Slow(delay, status, body)) => {
+                                std::thread::sleep(delay);
+                                (status, body)
+                            }
+                            Some(Reply::Hangup) | None => break,
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let stream = reader.get_mut();
+                        if stream.write_all(head.as_bytes()).is_err()
+                            || stream.write_all(body.as_bytes()).is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+            Server {
+                port,
+                requests,
+                connections,
+            }
+        }
+
+        pub fn client(&self) -> Client {
+            self.client_with(Duration::from_secs(5), 256, 1 << 19, || false)
+        }
+
+        pub fn client_with(
+            &self,
+            timeout: Duration,
+            batch_rows: usize,
+            batch_bytes: usize,
+            interrupted: fn() -> bool,
+        ) -> Client {
+            client_to(
+                &format!("http://127.0.0.1:{}/0.1.0", self.port),
+                timeout,
+                batch_rows,
+                batch_bytes,
+                interrupted,
+            )
+        }
+
+        pub fn requests(&self) -> Vec<Request> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    pub fn client_to(
+        base_url: &str,
+        timeout: Duration,
+        batch_rows: usize,
+        batch_bytes: usize,
+        interrupted: fn() -> bool,
+    ) -> Client {
+        Client::new(
+            base_url,
+            Options {
+                credentials: Some(("app", "secret")),
+                ca_pem: None,
+                verify: true,
+                timeout,
+                batch_rows,
+                batch_bytes,
+                max_idle: 2,
+                interrupted,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A port nothing listens on.
+    pub fn closed_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn read_request(reader: &mut BufReader<std::net::TcpStream>) -> Option<Request> {
+        let mut request = Request::default();
+        if reader.read_line(&mut request.line).ok()? == 0 {
+            return None;
+        }
+        request.line = request.line.trim_end().to_string();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end().to_ascii_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            request.headers.push(line);
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).ok()?;
+        request.body = String::from_utf8(body).unwrap();
+        Some(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::testing::*;
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_request_carries_the_login_and_the_body() {
+        let server = Server::start(vec![ok("{\"a\":1}")]);
+        let reply = server
+            .client()
+            .send(Method::Post, "/batch", b"{\"x\":2}", WAIT);
+        assert_eq!(reply.unwrap(), b"{\"a\":1}");
+        let request = &server.requests()[0];
+        assert_eq!(request.line, "POST /0.1.0/batch HTTP/1.1");
+        assert_eq!(request.body, "{\"x\":2}");
+        for header in [
+            "authorization: Basic YXBwOnNlY3JldA==",
+            "content-type: application/json",
+            "accept-encoding: identity",
+        ] {
+            let header = header.to_ascii_lowercase();
+            assert!(request.headers.contains(&header), "{:?}", request.headers);
+        }
+    }
+
+    #[test]
+    fn a_delete_carries_its_body_and_a_get_has_none() {
+        let server = Server::start(vec![ok("{}"), ok("")]);
+        let client = server.client();
+        client
+            .send(Method::Delete, "/batchdelete", b"{\"x\":1}", WAIT)
+            .unwrap();
+        client.send(Method::Get, "/ping", b"", WAIT).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests[0].line, "DELETE /0.1.0/batchdelete HTTP/1.1");
+        assert_eq!(requests[0].body, "{\"x\":1}");
+        assert_eq!(requests[1].line, "GET /0.1.0/ping HTTP/1.1");
+        assert_eq!(requests[1].body, "");
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn another_status_than_200_comes_back_with_its_body() {
+        let server = Server::start(vec![Reply::Status(409, "exists".to_string())]);
+        match server
+            .client()
+            .send(Method::Post, "/batchwrite", b"{}", WAIT)
+        {
+            Err(Failure::Status(409, body)) => assert_eq!(body, b"exists"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed() {
+        let server = Server::start(vec![Reply::Status(307, String::new())]);
+        let reply = server.client().send(Method::Post, "/batch", b"{}", WAIT);
+        assert!(matches!(reply, Err(Failure::Status(307, _))), "{reply:?}");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_connection_sent_nothing() {
+        let client = client_to(
+            &format!("http://127.0.0.1:{}/0.1.0", closed_port()),
+            WAIT,
+            256,
+            1 << 19,
+            || false,
+        );
+        let reply = client.send(Method::Post, "/batchwrite", b"{}", WAIT);
+        assert!(matches!(reply, Err(Failure::NotConnected(_))), "{reply:?}");
+    }
+
+    #[test]
+    fn a_failed_tls_handshake_sent_nothing() {
+        // A server that speaks plain HTTP, reached over https.
+        let server = Server::start(vec![ok("{}")]);
+        let client = client_to(
+            &format!("https://127.0.0.1:{}/0.1.0", server.port),
+            WAIT,
+            256,
+            1 << 19,
+            || false,
+        );
+        let reply = client.send(Method::Post, "/batchwrite", b"{\"secret\":1}", WAIT);
+        assert!(matches!(reply, Err(Failure::NotConnected(_))), "{reply:?}");
+        assert!(
+            server
+                .requests()
+                .iter()
+                .all(|request| !request.body.contains("secret"))
+        );
+    }
+
+    #[test]
+    fn a_connection_closed_before_the_reply_is_no_reply() {
+        let server = Server::start(vec![Reply::Hangup]);
+        let reply = server
+            .client()
+            .send(Method::Post, "/batchwrite", b"{}", WAIT);
+        assert!(matches!(reply, Err(Failure::NoReply(_))), "{reply:?}");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn the_deadline_bounds_the_whole_call() {
+        let server = Server::start(vec![Reply::Slow(
+            Duration::from_secs(3),
+            200,
+            "{}".to_string(),
+        )]);
+        let started = Instant::now();
+        let reply = server
+            .client()
+            .send(Method::Post, "/batch", b"{}", Duration::from_millis(350));
+        assert!(matches!(reply, Err(Failure::NoReply(_))), "{reply:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_wait_longer_than_one_check_still_gets_its_reply() {
+        let server = Server::start(vec![Reply::Slow(
+            Duration::from_millis(350),
+            200,
+            "{}".to_string(),
+        )]);
+        let reply = server.client().send(Method::Post, "/batch", b"{}", WAIT);
+        assert_eq!(reply.unwrap(), b"{}");
+    }
+
+    #[test]
+    fn a_wait_stops_when_interrupted() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn second_time() -> bool {
+            ASKED.fetch_add(1, Ordering::SeqCst) >= 1
+        }
+        let server = Server::start(vec![Reply::Slow(
+            Duration::from_secs(3),
+            200,
+            "{}".to_string(),
+        )]);
+        let client = server.client_with(WAIT, 256, 1 << 19, second_time);
+        let started = Instant::now();
+        let reply = client.send(Method::Post, "/batch", b"{}", WAIT);
+        assert!(matches!(reply, Err(Failure::Interrupted)), "{reply:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_login_needs_a_user_name_without_a_colon() {
+        let options = |user: &'static str| Options {
+            credentials: Some((user, "secret")),
+            ca_pem: None,
+            verify: true,
+            timeout: WAIT,
+            batch_rows: 1,
+            batch_bytes: 1,
+            max_idle: 1,
+            interrupted: || false,
+        };
+        assert!(Client::new("https://db.example:4406/0.1.0", options("a:b")).is_err());
+        assert!(Client::new("https://db.example:4406/0.1.0", options("")).is_err());
+        assert!(Client::new("https://db.example:4406/0.1.0", options("app")).is_ok());
+    }
+
+    /// A TLS server on a local port with a self-signed certificate for the name `localhost`,
+    /// which answers each connection's first request with an empty 200. Returns its port and
+    /// its certificate as PEM.
+    fn tls_server(is_ca: rcgen::IsCa) -> (u16, String) {
+        use std::io::{Read, Write};
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.is_ca = is_ca;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let config = rustls::ServerConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.der().clone()], key.into())
+            .unwrap();
+        let config = std::sync::Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let Ok(connection) = rustls::ServerConnection::new(config.clone()) else {
+                    continue;
+                };
+                let mut stream = rustls::StreamOwned::new(connection, stream);
+                let mut request = [0u8; 4096];
+                // The read fails when the client turned the certificate down.
+                if stream.read(&mut request).is_ok() {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        (port, certificate.pem())
+    }
+
+    fn ping_over_tls(
+        host: &str,
+        port: u16,
+        ca_pem: Option<&str>,
+        verify: bool,
+    ) -> Result<Vec<u8>, Failure> {
+        let options = Options {
+            credentials: Some(("app", "secret")),
+            ca_pem: ca_pem.map(str::as_bytes),
+            verify,
+            timeout: WAIT,
+            batch_rows: 1,
+            batch_bytes: 1,
+            max_idle: 1,
+            interrupted: || false,
+        };
+        Client::new(&format!("https://{host}:{port}/0.1.0"), options)
+            .unwrap()
+            .send(Method::Get, "/ping", b"", WAIT)
+    }
+
+    #[test]
+    fn a_server_is_verified_against_the_certificates_given() {
+        let (port, pem) = tls_server(rcgen::IsCa::NoCa);
+        assert_eq!(
+            ping_over_tls("localhost", port, Some(&pem), true).unwrap(),
+            b""
+        );
+        // No authority the library has built in issued it.
+        let unknown = ping_over_tls("localhost", port, None, true);
+        assert!(
+            matches!(unknown, Err(Failure::NotConnected(_))),
+            "{unknown:?}"
+        );
+        // The certificate names localhost, not this address.
+        let misnamed = ping_over_tls("127.0.0.1", port, Some(&pem), true);
+        assert!(
+            matches!(misnamed, Err(Failure::NotConnected(_))),
+            "{misnamed:?}"
+        );
+        let (_, other) = tls_server(rcgen::IsCa::NoCa);
+        let wrong = ping_over_tls("localhost", port, Some(&other), true);
+        assert!(matches!(wrong, Err(Failure::NotConnected(_))), "{wrong:?}");
+    }
+
+    #[test]
+    fn verification_can_be_turned_off() {
+        let (port, _) = tls_server(rcgen::IsCa::NoCa);
+        assert_eq!(ping_over_tls("127.0.0.1", port, None, false).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_ca_certificate_is_not_accepted_as_a_servers_own() {
+        let (port, pem) = tls_server(rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained));
+        match ping_over_tls("localhost", port, Some(&pem), true) {
+            Err(Failure::NotConnected(reason)) => {
+                assert!(
+                    reason.contains("Give the server a leaf certificate"),
+                    "{reason}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_ca_file_without_a_certificate_is_refused() {
+        let options = Options {
+            credentials: None,
+            ca_pem: Some(b"not a certificate"),
+            verify: true,
+            timeout: WAIT,
+            batch_rows: 1,
+            batch_bytes: 1,
+            max_idle: 1,
+            interrupted: || false,
+        };
+        assert!(Client::new("https://db.example:4406/0.1.0", options).is_err());
+    }
+}

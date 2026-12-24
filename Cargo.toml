@@ -1,0 +1,37 @@
+[package]
+name = "hops-native"
+version = "5.5.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "REST client for RonDB and Arrow conversion, the native core of the hops Python library"
+publish = false
+
+[lib]
+name = "hops_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Off for `cargo test`, which runs the crate without a Python interpreter.
+python = ["dep:pyo3", "arrow/pyarrow"]
+
+[dependencies]
+arrow = { version = "60.2", default-features = false }
+base64 = "0.23"
+# Arrow builds on it already; here for dates between their text and day or microsecond counts.
+chrono = { version = "0.4", default-features = false }
+# Must be the pyo3 minor that arrow's pyarrow feature builds against.
+pyo3 = { version = "0.29", features = ["abi3-py310"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "arbitrary_precision"] }
+# rustls with its default provider, aws-lc-rs, and the Mozilla root certificates built in.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+# A TLS server with a certificate made on the spot, to test what the client verifies.
+rcgen = "0.14"
+rustls = "0.23"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

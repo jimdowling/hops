@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "hops"
+version = "5.5.0"
+description = "Tables and feature views on RonDB, through its REST server"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = ["pyarrow>=17"]
+
+[project.optional-dependencies]
+pandas = ["pandas>=2"]
+polars = ["polars>=1"]
+duckdb = ["duckdb>=1.1"]
+dev = ["pytest>=8", "ruff>=0.6", "pandas>=2", "polars>=1", "duckdb>=1.1", "numpy>=1.26"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "hops._native"
+features = ["python", "pyo3/extension-module"]
+
+[tool.ruff]
+line-length = 100
+src = ["python", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

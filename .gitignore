@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Rust
+/target/
+# The extension module maturin develop puts beside the Python sources
+python/hops/_native*.so
