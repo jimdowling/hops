@@ -56,3 +56,13 @@ Hopsworks serves a view through the REST server's feature store calls, which rea
 - **What is read.** A mirror-mode table of lakeSync is read as it is. An append-mode table is read as the newest row of each primary key, without deleted keys. Point-in-time joins order by the declared event time over that relation. A row corrected later with an earlier event time is seen in its corrected form.
 - **The limit** of a query is part of the statement. Hopsworks applies it in the client.
 - **DuckDB identifiers** are printed with double quotes by the generator. Hopsworks prints backticks and rewrites them before execution.
+- **Each read is pinned to a snapshot.** The newest snapshot of every table is looked up when a read starts and the statement reads the table at that snapshot, so every reference to a table in one statement sees the same rows. `training_snapshots` of a view keeps those of its last training read.
+- **Event-time bounds** of a batch or training read are filters on the root's event time, from `start_time` inclusive to `end_time` exclusive, as in Hopsworks.
+- **The window of an aggregate** in a read that is not point-in-time ends at the time of the read, printed as a timestamp literal. Aggregates are always cast to their output type, since a column of hops always has a type.
+- **A LIKE pattern** is printed with the escape clause of the dialect (`ESCAPE '\'` for DuckDB, the doubled form for Spark).
+- **A composite key in the row filter of a collect** is printed as `(a, b) IN (SELECT DISTINCT ...)`. Hopsworks prints `ROW(a, b)`.
+- **Refused in a point-in-time query,** where Hopsworks prints a statement that does not run: a joined table without an event time under a nested join, and a filter of a joined table that reads another table's columns.
+- **The rank form for Spark** refuses two different columns that would get one name in a WITH query and asks for a prefix; Hopsworks prints both. Where a nested chain stands beside plain joins, the chain is joined with INNER when any join of the chain is INNER, so that the result equals the ASOF form; Hopsworks takes the type of the last nested join.
+- **The ASOF form** selects the features of the query only. Hopsworks also selects a filtered column of a nested table.
+- **Training data is split in memory.** With a seed, the rows are first put in an order of their values, so the same rows give the same parts whatever order they were read in.
+- Collect and aggregate under a point-in-time join are not generated yet.

@@ -15,6 +15,7 @@ from hops.feature import Feature
 from hops.feature_view import FeatureView
 from hops.filter import Filter, Logic
 from hops.join import Join
+from hops.offline import offline
 from hops.query import Query
 from hops.schema import Column, ColumnType, Index, Ring, TableSchema
 from hops.table import Table
@@ -43,4 +44,5 @@ __all__ = [
     "UnknownOutcomeError",
     "__version__",
     "connect",
+    "offline",
 ]
