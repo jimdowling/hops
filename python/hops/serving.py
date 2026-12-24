@@ -255,23 +255,54 @@ class ChainRead(StatementRead):
 Read = PointRead | AggregateRead | CollectRead | ChainRead
 
 
+class _Deadline:
+    """The moment a read has to be done by: `timeout` seconds after this is
+    made, or never for None."""
+
+    def __init__(self, timeout: float | None) -> None:
+        self.timeout = timeout
+        self._end = None if timeout is None else time.monotonic() + timeout
+
+    def request(self, send: Callable[[float | None], Any]) -> Any:
+        """What `send` returns, given the seconds its request may take: the
+        time that is left, or None for the connection's own timeout.
+
+        Raises `UnavailableError`, the error of a request without an answer,
+        saying that the read ran out of time, when the time is up before the
+        request starts or while it waits.
+        """
+        if self._end is None:
+            return send(None)
+        left = self._end - time.monotonic()
+        if left <= 0:
+            raise self._expired()
+        try:
+            return send(left)
+        except errors.UnavailableError as error:
+            if time.monotonic() < self._end:
+                raise
+            raise self._expired() from error
+
+    def _expired(self) -> errors.UnavailableError:
+        return errors.UnavailableError(
+            0, f"the online read did not finish within its timeout of {self.timeout:g} seconds"
+        )
+
+
 def _run(
-    connection: Any, template: Template, statement: str, deadline: float | None
+    connection: Any, template: Template, statement: str, deadline: _Deadline
 ) -> list[dict[str, Any]]:
-    _check_time(deadline)
-    return connection.query(statement, template.database, types=template.types)
+    return deadline.request(
+        lambda left: connection.query(
+            statement, template.database, types=template.types, timeout=left
+        )
+    )
 
 
 def _read_rows(
-    connection: Any, operations: Sequence[tuple[Any, ...]], deadline: float | None
+    connection: Any, operations: Sequence[tuple[Any, ...]], deadline: _Deadline
 ) -> list[dict[str, Any] | None]:
-    _check_time(deadline)
-    return connection._batch_read(operations)
-
-
-def _check_time(deadline: float | None) -> None:
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("the online read took longer than its timeout")
+    return deadline.request(lambda left: connection._batch_read(operations, timeout=left))
 
 
 def _key_value(value: Any, feature_type: str) -> Any:
@@ -360,7 +391,8 @@ class ServingPlan:
     ) -> list[dict[str, Any]]:
         """Reads one feature vector per entry, as a dict of the plan's features.
 
-        `connection` gives `query` and `_batch_read` of `hops.Connection`.
+        `connection` gives `query` and `_batch_read` of `hops.Connection`,
+        both with their `timeout`.
         Aggregation windows of every entry end at one instant, the time of
         the call.
 
@@ -374,11 +406,12 @@ class ServingPlan:
         of an entity without rows is a count of 0 and None otherwise, and a
         collect an empty list; neither is missing.
 
-        `timeout`, in seconds, bounds the call: TimeoutError is raised when a
-        request would start after it. A request that is under way is bounded
-        by the timeout of the connection.
+        `timeout`, in seconds, bounds the call: each request gets the time that
+        is left, and `UnavailableError` is raised when none is or a request
+        gets no answer in it. Without it each request has the timeout of the
+        connection.
         """
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = _Deadline(timeout)
         now = datetime.now(timezone.utc)
         given = [_given(entry, self._names) for entry in entries]
         plural = len(given) > 1
@@ -452,7 +485,7 @@ class ServingPlan:
         connection: Any,
         work: Mapping[int, Sequence[Key | None]],
         now: datetime,
-        deadline: float | None,
+        deadline: _Deadline,
         following: bool,
     ) -> dict[int, dict[Key, Any]]:
         """One round of requests: for each read of `work`, by its position in
@@ -679,6 +712,7 @@ def scan_rows(
     connection: Any,
     entry: Mapping[str, Any],
     limit: int | None = None,
+    timeout: float | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """The most recent rows of one entity, and the names of their columns.
 
@@ -692,14 +726,19 @@ def scan_rows(
     The entry gives the entity key: the primary key without the order column
     or the event time. Other serving keys in it are ignored.
 
+    `timeout`, in seconds, bounds the request in place of the timeout of the
+    connection.
+
     Raises `FeatureViewError` for any other query, `EntryError` for an entry
-    without the entity key, and ValueError for a limit that is not a positive
-    integer or that the second form lacks.
+    without the entity key, ValueError for a limit that is not a positive
+    integer or that the second form lacks, and `UnavailableError` for a read
+    that runs out of time.
     Ported from VectorServer._scan_rows_ronsql and _scan_rows_feature_view of
     hopsworks-api.
     """
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
         raise ValueError(f"limit must be a positive integer or None, got {limit!r}")
+    deadline = _Deadline(timeout)
     key_of = {(key.node_id, key.feature_name): key for key in serving_keys}
     values = _given(entry, {key.required_serving_key for key in serving_keys})
     root = query.root
@@ -736,9 +775,7 @@ def scan_rows(
     if collects:
         read = _history_read(node, sources, (), node.outputs)
         template = ronsql.collect_statement(node, limit=limit)
-        rows = connection.query(
-            ronsql.bind(template, entity), template.database, types=template.types
-        )
+        rows = _run(connection, template, ronsql.bind(template, entity), deadline)
         return list(template.types), read.ordered(rows)
 
     index = table.schema.ordered_index_on(table.primary_key)
@@ -757,15 +794,15 @@ def scan_rows(
     if not features:
         raise errors.FeatureViewError("the feature view has no features to scan")
     bound = {"values": list(entity), "inclusive": True}
-    rows = table.scan(
-        list(dict.fromkeys(feature.source for feature in features)),
-        limit=limit,
-        index={
-            "name": index.name,
-            "key_columns": list(index.columns),
-            "order": "desc",
-            "ranges": [{"lower": bound, "upper": bound}],
-        },
+    columns = list(dict.fromkeys(feature.source for feature in features))
+    newest_first = {
+        "name": index.name,
+        "key_columns": list(index.columns),
+        "order": "desc",
+        "ranges": [{"lower": bound, "upper": bound}],
+    }
+    rows = deadline.request(
+        lambda left: table.scan(columns, limit=limit, index=newest_first, timeout=left)
     )
     names = [feature.name for feature in features]
     return names, [{feature.name: row.get(feature.source) for feature in features} for row in rows]

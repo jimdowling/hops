@@ -32,11 +32,14 @@ class FakeConnection:
     return and not only by their text.
 
     `requests` lists what was asked: `("batch", [(table, key, columns), ...])`
-    and `("query", statement, database)`.
+    and `("query", statement, database)`, and `timeouts` the timeout each
+    request was given. A request takes `delay` seconds.
     """
 
     def __init__(self, *tables):
         self.requests = []
+        self.timeouts = []
+        self.delay = 0.0
         self.db = sqlite3.connect(":memory:")
         self.db.row_factory = sqlite3.Row
         for name, pick in (("GREATEST", max), ("LEAST", min)):
@@ -84,10 +87,14 @@ class FakeConnection:
             return float(value)
         return value
 
-    def _batch_read(self, operations):
-        self.requests.append(
-            ("batch", [(table.name, dict(key), columns) for table, key, columns in operations])
-        )
+    def _asked(self, request, timeout):
+        self.requests.append(request)
+        self.timeouts.append(timeout)
+        time.sleep(self.delay)
+
+    def _batch_read(self, operations, *, timeout=None):
+        asked = [(table.name, dict(key), columns) for table, key, columns in operations]
+        self._asked(("batch", asked), timeout)
         found = []
         for table, key, columns in operations:
             where = " AND ".join(f"`{name}` = ?" for name in key)
@@ -105,8 +112,8 @@ class FakeConnection:
             )
         return found
 
-    def query(self, sql, database=None, *, arrow=False, types=None):
-        self.requests.append(("query", sql, database))
+    def query(self, sql, database=None, *, arrow=False, types=None, timeout=None):
+        self._asked(("query", sql, database), timeout)
         types = types or {}
         return [
             {name: self._read(value, types.get(name)) for name, value in dict(row).items()}
@@ -811,11 +818,80 @@ class TestEntries:
 
         assert (vector["plan"], vector["daily_limit"], vector["h_count"]) == ("free", None, 1)
 
-    def test_the_timeout_is_checked_before_each_request(self, db):
-        with pytest.raises(TimeoutError):
+
+class TestDeadline:
+    """A view of two rounds: the root, then a table by a key of the root's row
+    and the statement under it."""
+
+    def plan(self):
+        return plan_of(
+            accounts.select(["plan"])
+            .join(
+                owners.select(["tier"]).join(regions.select(["region_name"]), on=["region_id"]),
+                on=["owner_id"],
+            )
+            .join(spend(), on=["account_id"], prefix="h_")
+        )
+
+    def test_each_request_gets_the_time_that_is_left(self, db):
+        db.delay = 0.02
+
+        [vector] = self.plan().read(db, [{"account_id": 1}], timeout=5)
+
+        assert (vector["tier"], vector["region_name"], vector["h_count"]) == (3, "Svealand", 3)
+        assert [request[0] for request in db.requests] == ["batch", "query", "batch", "query"]
+        assert all(0 < timeout <= 5 for timeout in db.timeouts)
+        assert db.timeouts == sorted(db.timeouts, reverse=True)
+        assert db.timeouts[0] - db.timeouts[-1] >= 0.06
+
+    def test_without_a_timeout_each_request_has_the_connections(self, db):
+        self.plan().read(db, [{"account_id": 1}])
+
+        assert db.timeouts == [None] * 4
+
+    def test_a_timeout_that_has_passed_sends_nothing(self, db):
+        with pytest.raises(errors.UnavailableError, match="within its timeout of 0 seconds"):
             self.plan().read(db, [{"account_id": 1}], timeout=0)
         assert db.requests == []
-        assert self.plan().read(db, [{"account_id": 1}], timeout=30)
+
+    def test_a_read_that_runs_out_of_time_stops(self, db):
+        # The two requests of the first round start in time, at 0 and 0.2 s;
+        # those of the second would start at 0.4 s.
+        db.delay = 0.2
+
+        with pytest.raises(errors.UnavailableError) as late:
+            self.plan().read(db, [{"account_id": 1}], timeout=0.3)
+
+        assert late.value.status == 0
+        assert late.value.message == (
+            "the online read did not finish within its timeout of 0.3 seconds"
+        )
+        assert [request[0] for request in db.requests] == ["batch", "query"]
+
+    def test_a_request_without_an_answer_in_time_is_the_timeout_of_the_read(self, db):
+        unanswered = errors.UnavailableError(0, "no answer from the server: timeout")
+
+        def query(sql, database=None, **options):
+            time.sleep(options["timeout"])
+            raise unanswered
+
+        db.query = query
+
+        with pytest.raises(errors.UnavailableError, match="within its timeout of 0.05") as late:
+            self.plan().read(db, [{"account_id": 1}], timeout=0.05)
+        assert late.value.__cause__ is unanswered
+
+    def test_a_server_that_is_away_before_the_time_is_up_is_not_a_timeout(self, db):
+        away = errors.UnavailableError(0, "cannot connect")
+
+        def query(sql, database=None, **options):
+            raise away
+
+        db.query = query
+
+        with pytest.raises(errors.UnavailableError) as raised:
+            self.plan().read(db, [{"account_id": 1}], timeout=30)
+        assert raised.value is away
 
 
 class TestRequestsAtOnce:
@@ -830,7 +906,7 @@ class TestRequestsAtOnce:
             self.under_way = 0
             self.most = 0
 
-        def query(self, sql, database=None, *, arrow=False, types=None):
+        def query(self, sql, database=None, *, arrow=False, types=None, timeout=None):
             with self.lock:
                 self.under_way += 1
                 self.most = max(self.most, self.under_way)
@@ -877,7 +953,7 @@ class TestRequestsAtOnce:
         threads = []
 
         class Here:
-            def query(self, sql, database=None, *, arrow=False, types=None):
+            def query(self, sql, database=None, *, arrow=False, types=None, timeout=None):
                 threads.append(threading.current_thread())
                 return []
 
@@ -1058,6 +1134,7 @@ class TestScan:
         assert asked == {
             "columns": ["ts", "amount"],
             "limit": 2,
+            "timeout": None,
             "index": {
                 "name": "PRIMARY",
                 "key_columns": ["account_id", "ts"],
@@ -1066,6 +1143,29 @@ class TestScan:
             },
         }
         assert db.requests == []
+
+    def test_a_scan_has_a_timeout(self, db, monkeypatch):
+        asked = {}
+        monkeypatch.setattr(tx, "scan", lambda columns, **options: asked.update(options) or [])
+        collected = accounts.select(["plan"]).join(
+            tx.select(["amount"]).collect(3), on=["account_id"], prefix="last_"
+        )
+        resolved = resolve(collected, AliasConvention.PERSISTED)
+        one_table = resolve(tx.select(["amount"]), AliasConvention.PERSISTED)
+
+        def scan(query, timeout):
+            return serving.scan_rows(
+                query, keys_of(query), query.features, db, {"account_id": 1}, 2, timeout
+            )
+
+        scan(resolved, 5)
+        scan(one_table, 5)
+
+        assert 0 < db.timeouts[0] <= 5 and 0 < asked["timeout"] <= 5
+        for query in (resolved, one_table):
+            with pytest.raises(errors.UnavailableError, match="within its timeout of 0 seconds"):
+                scan(query, 0)
+        assert len(db.requests) == 1
 
     def test_one_table_needs_a_limit_no_filter_and_a_history(self, db):
         plain = tx.select(["amount"])

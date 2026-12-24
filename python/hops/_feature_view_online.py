@@ -29,8 +29,9 @@ class FeatureViewOnline:
     joined on a column of the root table outside the root's key may be left
     out: it is then taken from the root's row.
 
-    The view is compiled into a serving plan at the first read, or by
-    `init_serving`. A view that cannot be read online raises a
+    The view is compiled into a serving plan by `init_serving`, which
+    `Connection.create_feature_view` calls unless told otherwise, or else at
+    the first read. A view that cannot be read online raises a
     `hops.errors.UnservableError` then, with the reason.
 
     The filter of the query applies to the rows a collect or an aggregate
@@ -118,9 +119,9 @@ class FeatureViewOnline:
         column is the value of the entry's key whether or not the row exists,
         and a table that gives only key columns is not read.
 
-        `timeout`, in seconds, bounds the read: TimeoutError is raised when a
-        request would start after it; a request that is under way is bounded
-        by the timeout of the connection.
+        `timeout`, in seconds, bounds the whole read: each request gets the
+        time that is left, and `hops.UnavailableError` is raised when the read
+        runs out of it. Without it each request has the connection's timeout.
         """
         _check(return_type, VECTOR_TYPES)
         plan = self._vector_plan()
@@ -165,15 +166,19 @@ class FeatureViewOnline:
         entry: Mapping[str, Any] | None = None,
         return_type: str = "pandas",
         *,
+        timeout: float | None = None,
         serving_keys: Mapping[str, Any] | None = None,
     ) -> Any:
         """Reads the inference helper columns of one entry: a DataFrame of one
         row, or with `return_type="dict"` a dict. A helper whose row does not
-        exist is None."""
+        exist is None. `timeout` is that of `get_feature_vector`."""
         _check(return_type, HELPER_TYPES)
         plan = self._helper_plan()
         rows = plan.read(
-            self._online_connection(), [_alias(entry, serving_keys)], allow_missing=True
+            self._online_connection(),
+            [_alias(entry, serving_keys)],
+            allow_missing=True,
+            timeout=timeout,
         )
         return rows[0] if return_type == "dict" else _frame(rows, plan.features, return_type)
 
@@ -182,16 +187,20 @@ class FeatureViewOnline:
         entries: Sequence[Mapping[str, Any]] | None = None,
         return_type: str = "pandas",
         *,
+        timeout: float | None = None,
         serving_keys: Sequence[Mapping[str, Any]] | None = None,
     ) -> Any:
         """Reads the inference helper columns of each entry: a DataFrame with a
-        row per entry, or with `return_type="dict"` a list of dicts."""
+        row per entry, or with `return_type="dict"` a list of dicts. `timeout`
+        is that of `get_feature_vector`."""
         _check(return_type, HELPER_TYPES)
         plan = self._helper_plan()
         entries = list(_alias(entries, serving_keys))
         rows: list[dict[str, Any]] = []
         if entries:
-            rows = plan.read(self._online_connection(), entries, allow_missing=True)
+            rows = plan.read(
+                self._online_connection(), entries, allow_missing=True, timeout=timeout
+            )
         return rows if return_type == "dict" else _frame(rows, plan.features, return_type)
 
     def scan_vectors(
@@ -200,6 +209,7 @@ class FeatureViewOnline:
         limit: int | None = None,
         return_type: str = "pandas",
         *,
+        timeout: float | None = None,
         serving_keys: Mapping[str, Any] | None = None,
     ) -> Any:
         """Reads the most recent rows of one entity, as a DataFrame or with
@@ -215,7 +225,9 @@ class FeatureViewOnline:
         connection of the table.
 
         The entry gives the entity key: the primary key without the order
-        column. Raises `FeatureViewError` for a view of any other shape.
+        column. `timeout`, in seconds, bounds the request in place of the
+        connection's timeout. Raises `FeatureViewError` for a view of any
+        other shape.
         """
         _check(return_type, SCAN_TYPES)
         names, rows = serving.scan_rows(
@@ -225,6 +237,7 @@ class FeatureViewOnline:
             self._online_connection(),
             _alias(entry, serving_keys),
             limit,
+            timeout,
         )
         return rows if return_type == "list" else _frame(rows, names, return_type)
 

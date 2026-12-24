@@ -137,12 +137,14 @@ class TableIO:
         filters: Mapping[str, Any] | None = None,
         index: Mapping[str, Any] | None = None,
         return_type: str = "rows",
+        timeout: float | None = None,
     ) -> Any:
         """Reads up to `limit` rows, whole or only `columns`.
 
         `filters` and `index` are the REST server's scan filter and index range objects, passed
         on as they are; a date, datetime, Decimal or bytes value in them is written as the
-        server reads it. Needs SELECT on the returned, filter and index columns."""
+        server reads it. Needs SELECT on the returned, filter and index columns. `timeout`,
+        in seconds, bounds the request in place of the connection's timeout."""
         _check(return_type)
         client, handle = self._io()
         body: dict[str, Any] = {"limit": limit}
@@ -154,8 +156,9 @@ class TableIO:
             body["index"] = index
         text = json.dumps(body, default=_json_value)
         if return_type == "rows":
-            return client.scan(handle, text, _names(columns))
-        return _returned([client.scan(handle, text, _names(columns), True)], return_type)
+            return client.scan(handle, text, _names(columns), False, timeout)
+        found = client.scan(handle, text, _names(columns), True, timeout)
+        return _returned([found], return_type)
 
     def _io(self) -> tuple[Any, Any]:
         """The native client and this table as the native core takes it."""

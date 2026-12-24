@@ -127,8 +127,31 @@ class TestFeatureVector:
         assert fv.get_feature_vector({"account_id": 3}, allow_missing=True) == flat_vector(3)
 
     def test_a_timeout_that_has_passed_is_an_error(self, db):
-        with pytest.raises(TimeoutError):
-            flat_view(db).get_feature_vector({"account_id": 1}, timeout=0)
+        fv = flat_view(db)
+        entry = {"account_id": 1}
+
+        for read in (
+            lambda: fv.get_feature_vector(entry, timeout=0),
+            lambda: fv.get_feature_vectors([entry], timeout=0),
+            lambda: fv.get_inference_helper(entry, timeout=0),
+            lambda: fv.get_inference_helpers([entry], timeout=0),
+            lambda: collect_view(db).scan_vectors(entry, timeout=0),
+        ):
+            with pytest.raises(hops.UnavailableError, match="within its timeout of 0 seconds"):
+                read()
+        assert db.requests == []
+
+    def test_every_read_gives_its_requests_the_time_that_is_left(self, db):
+        fv = flat_view(db)
+        entry = {"account_id": 1}
+
+        fv.get_feature_vector(entry, timeout=5)
+        fv.get_feature_vectors([entry], timeout=5)
+        fv.get_inference_helper(entry, timeout=5)
+        fv.get_inference_helpers([entry], timeout=5)
+        collect_view(db).scan_vectors(entry, timeout=5)
+
+        assert len(db.timeouts) == 7 and all(0 < timeout <= 5 for timeout in db.timeouts)
 
     def test_a_collected_feature_is_a_list_of_dicts(self, db):
         fv = collect_view(db)

@@ -41,10 +41,12 @@ the server is by the environment:
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import pathlib
 import statistics
 import sys
+import tempfile
 import time
 import warnings
 from decimal import Decimal
@@ -233,9 +235,7 @@ def view_of(db, t):
         )
         .join(t.tx.select(["amount", "category"]).collect(3), on=["account_id"], prefix="last_")
     )
-    return hops.FeatureView(
-        "accounts", 1, query, inference_helper_columns=["opened"], connection=db
-    )
+    return db.create_feature_view("accounts", 1, query, inference_helper_columns=["opened"])
 
 
 def expected(account_id, accounts=ACCOUNTS, transactions=TX):
@@ -419,17 +419,64 @@ def filters(db, t):
         [0, None],
     ]
 
-    # What no statement can apply is refused when the view is compiled.
+    # What no statement can apply is refused when the view is made, unless it is made for
+    # offline reads.
     by_text = t.tx.select([]).filter(t.tx.category == "food").aggregate({"*": ["count"]})
+    raised(errors.StringFilterOnlineError, lambda: db.create_feature_view("food", 1, by_text))
+    offline_only = db.create_feature_view("food", 1, by_text, online=False)
     raised(
         errors.StringFilterOnlineError,
-        hops.FeatureView("food", 1, by_text, connection=db).init_serving,
+        lambda: offline_only.get_feature_vector({"account_id": A1}),
     )
     either = t.tx.select([]).filter((t.tx.fee > 1) | (t.tx.tip > 1)).aggregate({"*": ["count"]})
-    refused = raised(
-        errors.UnservableError, hops.FeatureView("or", 1, either, connection=db).init_serving
-    )
+    refused = raised(errors.UnservableError, lambda: db.create_feature_view("or", 1, either))
     assert refused.code == "COLLECT_UNSUPPORTED_ONLINE_FILTER"
+
+
+def saved_view(db, fv):
+    """The view saved to a file and loaded, as a serving program gets it."""
+    wanted = expected(A1)
+    with tempfile.TemporaryDirectory() as directory:
+        path = pathlib.Path(directory) / "accounts.json"
+        fv.save(path)
+        with warnings.catch_warnings():
+            # Every table is compared with the server's: a warning says one was not.
+            warnings.simplefilter("error")
+            loaded = db.load_feature_view(path)
+        assert loaded.to_dict() == fv.to_dict()
+        assert loaded.connection is db
+        same(
+            dict(zip(wanted, loaded.get_feature_vector({"account_id": A1}))),
+            wanted,
+            "the loaded view",
+        )
+        assert loaded.get_inference_helper({"account_id": A1}, return_type="dict") == {
+            "opened": ACCOUNTS[0]["opened"]
+        }
+
+        # A file that says another type of a column than the server is refused.
+        document = fv.to_dict()
+        columns = document["query"]["table"]["schema"]["columns"]
+        next(c for c in columns if c["name"] == "plan")["type"] = {"kind": "integer", "bits": 32}
+        path.write_text(json.dumps(document))
+        refused = raised(errors.FeatureViewError, lambda: db.load_feature_view(path))
+        assert "accounts" in str(refused) and "column 'plan'" in str(refused), refused
+
+
+def timeouts(fv):
+    wanted = expected(A1)
+    in_time = fv.get_feature_vector({"account_id": A1}, timeout=1.0)
+    same(dict(zip(wanted, in_time)), wanted, "a read with a timeout")
+    entries = [{"account_id": key} for key in (A1, A2, A5)]
+    assert len(fv.get_feature_vectors(entries, allow_missing=True, timeout=1.0)) == 3
+    assert fv.get_inference_helper({"account_id": A1}, return_type="dict", timeout=1.0)
+    assert len(fv.scan_vectors({"account_id": A5}, limit=2, timeout=1.0)) == 2
+    # No request is answered in a fifth of a millisecond.
+    late = raised(
+        hops.UnavailableError, lambda: fv.get_feature_vector({"account_id": A1}, timeout=0.0002)
+    )
+    assert "did not finish within its timeout" in late.message, late
+    assert fv.get_feature_vector({"account_id": A1}, timeout=1.0) == in_time
 
 
 def timing(fv):
@@ -472,6 +519,8 @@ def main():
         ("scans", lambda: scans(db, t, fv)),
         ("string keys", lambda: string_keys(db, t)),
         ("filters", lambda: filters(db, t)),
+        ("saved view", lambda: saved_view(db, fv)),
+        ("timeouts", lambda: timeouts(fv)),
         ("timing", lambda: timing(fv)),
     ]
     try:

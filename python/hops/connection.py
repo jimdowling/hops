@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
+import time
 import warnings
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -13,12 +15,15 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 
 from hops._table_io import _arrow, column_spec
-from hops.errors import AuthError, RonDBError
+from hops.errors import AuthError, FeatureViewError, RonDBError, UnavailableError
 from hops.schema import ColumnType, TableSchema
 from hops.table import Table
 
 if TYPE_CHECKING:
     from typing_extensions import Self
+
+    from hops.feature_view import FeatureView
+    from hops.query import Query
 
 API_VERSION = "0.1.0"
 
@@ -94,6 +99,7 @@ class Connection:
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         self.database = database
+        self._batch_size = batch_size
         # Imported here so that the rest of the library works without the compiled extension.
         self._native = importlib.import_module("hops._native")
         self._client = self._native.Client(
@@ -193,6 +199,7 @@ class Connection:
         *,
         arrow: bool = False,
         types: Mapping[str, str | ColumnType] | None = None,
+        timeout: float | None = None,
     ) -> Any:
         """Runs a RonSQL statement, a SELECT with aggregates, and returns its rows as a list of
         dicts, or with `arrow` as a pyarrow Table.
@@ -202,6 +209,9 @@ class Connection:
         a date as `date`, a binary as `bytes`. A column without a type is read by its JSON: an
         integer as int, a number with a fraction as float, text as str. RonSQL prints an AVG
         and a DECIMAL as a number with a fixed count of decimals.
+
+        `timeout`, in seconds, bounds the request in place of the connection's timeout.
+        UnavailableError is raised when no answer comes in that time.
         """
         database = database or self.database
         if not database:
@@ -212,7 +222,7 @@ class Connection:
                 column_spec(name, kind if isinstance(kind, ColumnType) else ColumnType.parse(kind))
                 for name, kind in types.items()
             ]
-        found = self._rest.ronsql(database, sql, specs, arrow)
+        found = self._rest.ronsql(database, sql, specs, arrow, timeout)
         return pa.Table.from_batches([found]) if arrow else found
 
     def ping(self) -> None:
@@ -220,7 +230,10 @@ class Connection:
         self._rest.ping()
 
     def _batch_read(
-        self, operations: Sequence[tuple[Table, Mapping[str, Any], Sequence[str] | None]]
+        self,
+        operations: Sequence[tuple[Table, Mapping[str, Any], Sequence[str] | None]],
+        *,
+        timeout: float | None = None,
     ) -> list[dict[str, Any] | None]:
         """Reads rows of one or several tables by primary key, in one request per `batch_size`
         keys.
@@ -232,7 +245,31 @@ class Connection:
         Returns one entry per operation, in the order given: the row as a dict of the columns
         read, or None when there is no such row. Raises as `Table.get_many` does: the request
         fails as a whole when the user may not read one of the tables or columns.
+
+        `timeout`, in seconds, bounds the call: each request of it gets the time that is left,
+        and UnavailableError is raised when none is. Without it, each request has the
+        connection's timeout.
         """
+        if timeout is None:
+            return self._read_rows(operations, None)
+        end = time.monotonic() + timeout
+        rows: list[dict[str, Any] | None] = []
+        # One request at a time, since the native core gives every request of a call the
+        # same time.
+        for start in range(0, len(operations), self._batch_size):
+            left = end - time.monotonic()
+            if left <= 0:
+                raise UnavailableError(
+                    0, f"no answer to a read of {len(operations)} rows within {timeout:g} seconds"
+                )
+            rows.extend(self._read_rows(operations[start : start + self._batch_size], left))
+        return rows
+
+    def _read_rows(
+        self,
+        operations: Sequence[tuple[Table, Mapping[str, Any], Sequence[str] | None]],
+        timeout: float | None,
+    ) -> list[dict[str, Any] | None]:
         groups: dict[tuple[int, tuple[str, ...] | None], tuple[Table, list[int], list]] = {}
         for position, (table, key, columns) in enumerate(operations):
             wanted = None if columns is None else tuple(columns)
@@ -250,7 +287,87 @@ class Connection:
             for (_, wanted), (table, _, keys) in groups.items()
         ]
         rows: list[dict[str, Any] | None] = [None] * len(operations)
-        for (_, positions, _), found in zip(groups.values(), self._rest.read(parts)):
-            for position, row in zip(positions, found):
+        found = self._rest.read(parts, False, timeout)
+        for (_, positions, _), part in zip(groups.values(), found):
+            for position, row in zip(positions, part):
                 rows[position] = row
         return rows
+
+    def create_feature_view(
+        self,
+        name: str,
+        version: int,
+        query: Query,
+        *,
+        labels: Sequence[str] = (),
+        inference_helper_columns: Sequence[str] = (),
+        training_helper_columns: Sequence[str] = (),
+        description: str = "",
+        online: bool = True,
+    ) -> FeatureView:
+        """A feature view over `query` that reads through this connection.
+
+        The roles name features of the query, as `hops.FeatureView` takes them. With `online`,
+        the view is compiled for online reads now, and one that cannot be read online is
+        refused here with a `hops.errors.UnservableError` that says why. Without it the view
+        is for offline reads, and its first online read raises that error.
+
+        Raises `hops.errors.QueryError` for a query that does not resolve and
+        `hops.errors.FeatureViewError` for a role given to a name that is not a feature of
+        the query. Sends nothing.
+        """
+        from hops.feature_view import FeatureView
+
+        view = FeatureView(
+            name,
+            version,
+            query,
+            labels=labels,
+            inference_helper_columns=inference_helper_columns,
+            training_helper_columns=training_helper_columns,
+            description=description,
+            connection=self,
+        )
+        if online:
+            view.init_serving()
+        return view
+
+    def load_feature_view(self, path: str | os.PathLike[str]) -> FeatureView:
+        """Reads a feature view from a file that `FeatureView.save` wrote, to read through
+        this connection.
+
+        The tables of the view are as the file describes them. Each is compared with the
+        table on the server, in one schema request per table: a different primary key, a
+        column that is gone, or one of another kind raises `hops.errors.FeatureViewError`.
+        A table whose definition the server does not give, because it has no schema call or
+        the user lacks SELECT on a column, is not compared, with a warning.
+        """
+        from hops.feature_view import FeatureView
+
+        with open(path, encoding="utf-8") as file:
+            view = FeatureView.from_dict(json.load(file), connection=self)
+        for table in view.query.tables:
+            name = f"{table.database}.{table.name}"
+            try:
+                text = self._rest.schema(table.database, table.name)
+                reason = "the server has no schema call"
+            except AuthError:
+                text = None
+                reason = "it does not exist or the user may not read all its columns"
+            if text is None:
+                warnings.warn(
+                    f"table {name} is not compared with the one on the server: {reason}",
+                    stacklevel=2,
+                )
+                continue
+            definition = json.loads(text)
+            if definition.get("primaryKey"):
+                differences = TableSchema.from_json(definition).check_declared(table.schema)
+            else:
+                differences = ["it has no primary key"]
+            if differences:
+                raise FeatureViewError(
+                    f"table {name} is not as the feature view in {os.fspath(path)} was saved "
+                    f"with: {'; '.join(differences)}"
+                )
+        return view

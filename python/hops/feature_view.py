@@ -4,6 +4,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import uuid
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -181,6 +185,28 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
             description=value.get("description", ""),
             connection=connection,
         )
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Writes the view to `path` as the JSON of `to_dict`, for
+        `Connection.load_feature_view` to read where the view is served.
+
+        A file at `path` is replaced. The file is written under another name
+        beside it and then renamed, so that a reader finds the old file or the
+        whole new one. Raises TypeError, before anything is written, for a
+        filter value that has no JSON form."""
+        text = json.dumps(self.to_dict(), indent=2) + "\n"
+        path = os.fspath(path)
+        temporary = f"{path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(temporary, "x", encoding="utf-8") as file:
+                file.write(text)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+            raise
 
     def __repr__(self) -> str:
         return f"FeatureView({self._name}, version {self._version})"
