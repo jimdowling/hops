@@ -33,6 +33,24 @@ The query model and the SQL generation of this library are ported from the Hopsw
 - **Floats** are printed without an exponent for RonSQL, whose number literals have none. For DuckDB and Spark a float that needs more than 38 digits is printed with an exponent.
 - **Identifiers** come only from the resolved schema. A name with a quote character or a control character, or longer than 64 bytes, is refused.
 
+## Online serving
+
+Hopsworks serves a view through the REST server's feature store calls, which read the view's definition from Hopsworks' own tables. hops reads plain tables: rows by primary key in one batch request, and RonSQL statements for collected and aggregated tables and for tables under a nested join. The statements are those of the backend (`PreparedStatementBuilder`), compared in the tests with its exported cases.
+
+- **String filters** on a collected or aggregated table are refused online, as the backend's current code does; one of its older exported cases (`filter_like`) still expects such a statement.
+- **A filter on a collected or aggregated table in a view with nested joins** is applied. The backend refuses the view.
+- **A condition written on another table's query that reads a column of a collected or aggregated table** is refused online. The backend would apply it.
+- **A collect needs an ordered index** on the entity key followed by the order column; without it the view is refused. The backend does not check.
+- **A grouped statement for a batch** is used when the entity key is one column, and for a string key only when its collation is binary or case-sensitive, since the server groups `a` and `A` together under a case-insensitive collation while results are matched by exact value. Otherwise a batch is read with one statement per entity.
+- **A key joined on a root column outside the root's primary key** may be left out of the entry and is then taken from the root's row. Hopsworks requires it in the entry.
+- **A missing row** raises `MissingFeaturesError` unless `allow_missing` is given; with it, the features of that table are None. Join types do not drop vectors online, and a batch returns one vector per entry; Hopsworks drops an entry whose lookups all came back empty.
+- **A feature that is a key column** has the entry's value even when the row is missing. An aggregate over no rows gives a count of 0 and None for the other functions; a collect gives an empty list.
+- **A filter on a table read by primary key** is not applied online, as in Hopsworks. `scan_vectors` on a single filtered table is refused.
+- **`scan_vectors(limit=)`** on a collect puts the smaller of the two limits into the statement.
+- **`return_type="numpy"`** gives an object array when a value is not a number.
+- **Errors** of a read are `EntryError` and `MissingFeaturesError`.
+- Not available: `passed_features`, the async reads, `scan_vectors` over joined tables.
+
 ## Offline
 
 - **What is read.** A mirror-mode table of lakeSync is read as it is. An append-mode table is read as the newest row of each primary key, without deleted keys. Point-in-time joins order by the declared event time over that relation. A row corrected later with an earlier event time is seen in its corrected form.

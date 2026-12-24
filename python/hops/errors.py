@@ -309,3 +309,89 @@ class HistoryRootWithNestedJoinsError(PushdownShapeError):
 class WindowedAggregateWithHistoryRootError(PushdownShapeError):
     """An aggregate with a window or a time-to-live is joined to a collected or
     aggregated root, in a point-in-time query."""
+
+
+class UnservableError(QueryError):
+    """The query of a feature view cannot be read online as it is written. The
+    classes under this one say why. Offline reads are not affected."""
+
+
+class OnlineFilterError(UnservableError):
+    """A filter on a collected or aggregated table cannot be part of its online
+    statement, which would then fold rows the filter excludes."""
+
+    code = "COLLECT_UNSUPPORTED_ONLINE_FILTER"
+
+
+class FilterUnderOrError(OnlineFilterError):
+    """A condition on a collected or aggregated table is an operand of an OR."""
+
+
+class FilterComparesColumnsError(OnlineFilterError):
+    """A condition on a collected or aggregated table compares two columns."""
+
+
+class FilterNotRenderableError(OnlineFilterError):
+    """A condition on a collected or aggregated table is not a comparison with
+    a number, a date or a time: a list of values, a test for NULL, or a
+    comparison with a boolean."""
+
+
+class StringFilterOnlineError(OnlineFilterError):
+    """A condition on a collected or aggregated table compares a string column.
+    RonSQL compares strings by the collation of the column and the offline
+    engines by their characters, so the two reads could fold different rows.
+
+    The backend raises nothing for this rule: it leaves the RonSQL statement
+    out and its client then refuses to serve the view over REST."""
+
+    code = None
+
+
+class GroupedStatementError(QueryError):
+    """One statement cannot read a batch of entities: the key has more than one
+    column, or a selected feature has the name of the key column that tells the
+    rows of the entities apart. A view is not refused for it: its batches are
+    read with one statement per entity."""
+
+
+class MixedJoinSubtreeError(UnservableError):
+    """The joins under a joined table are a mix of inner and left joins. One
+    statement per chain of joins cannot drop the whole row when an inner join
+    in another chain finds nothing."""
+
+
+class PartialKeyHopError(UnservableError):
+    """A join under a joined table does not cover the primary key of its
+    table, so a row could find many rows instead of one."""
+
+    code = "JOIN_ON_PARTIAL_PRIMARY_KEY"
+
+
+class CrossDatabaseStatementError(UnservableError):
+    """The tables joined under a joined table are in more than one database. A
+    RonSQL statement reads one."""
+
+
+class CollectNoOrderedIndexError(UnservableError):
+    """The table of a collect has no ordered index on its entity key followed
+    by the order column, which is what finds the most recent rows of an entity
+    without reading all of them."""
+
+    code = "COLLECT_NO_SERVABLE_INDEX"
+
+
+class UnservableKeyError(UnservableError):
+    """The key of a table cannot be given to an online read: a key column has a
+    type without a literal, or the table's keys are not serving keys of the
+    view."""
+
+
+class EntryError(ValueError):
+    """The entry of an online read does not fit the serving keys of the feature
+    view: a name that is no serving key, some but not all key columns of one
+    table, a missing key, or a value that is not of the key's type."""
+
+
+class MissingFeaturesError(LookupError):
+    """An online read without `allow_missing` found no row for some features."""
