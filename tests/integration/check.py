@@ -445,6 +445,37 @@ def types(db):
     raised(ValueError, lambda: table.insert({"id": 1, "tiny": 128}))
     table.delete(key)
 
+    # The other ends of the ranges, and empty values, from a frame with pandas' own types.
+    edge = {
+        "id": 2**63,
+        "tiny": 127,
+        "small": 0,
+        "medium": 8388607,
+        "big": 2**63 - 1,
+        "ratio": -2.5,
+        "score": 1e300,
+        "price": Decimal("-99999999.99"),
+        "name": "",
+        "raw": b"",
+        "day": dt.date(1970, 1, 1),
+        "at": moment,
+        "plain": moment,
+        "seen": moment.replace(tzinfo=UTC),
+        "yr": 1901,
+    }
+    frame = pd.DataFrame({name: [value] for name, value in edge.items()})
+    frame["id"] = frame["id"].astype("uint64")
+    keys = frame[["id"]]
+    if table.get_many(keys, ["tiny"]) != [None]:
+        table.delete(keys)
+    assert table.insert(frame) == 1
+    stored = edge | {"plain": moment.replace(microsecond=0)}
+    assert table.get_many(keys) == [stored], table.get_many(keys)
+    back = table.get_many(keys, return_type="pandas")
+    assert back["id"].iloc[0] == 2**63 and back["price"].iloc[0] == Decimal("-99999999.99")
+    assert table.get_many(keys, return_type="polars")["seen"].to_list() == [stored["seen"]]
+    assert table.delete(keys) == 1
+
 
 def main():
     db = connect()

@@ -26,7 +26,7 @@ import pyarrow as pa
 from hops.errors import RonDBError
 
 if TYPE_CHECKING:
-    from hops.schema import ColumnType
+    from hops.schema import ColumnType, TableSchema
 
 RETURN_TYPES = ("rows", "arrow", "pandas", "polars")
 
@@ -96,7 +96,7 @@ class TableIO:
         """Deletes the rows with the given primary keys and returns how many were sent. Raises
         NotFoundError if one does not exist. Columns other than the key's are ignored."""
         client, handle = self._io()
-        batches, _ = _arrow(keys)
+        batches, _ = _arrow(keys, self._schema)
         return _each(batches, lambda batch: client.delete(handle, batch))
 
     def get(self, key: Mapping[str, Any], columns: Sequence[str] | None = None) -> dict | None:
@@ -107,7 +107,7 @@ class TableIO:
         if not isinstance(key, Mapping):
             raise TypeError("a key is a dict of the primary key columns")
         client, handle = self._io()
-        batches, _ = _arrow(key)
+        batches, _ = _arrow(key, self._schema)
         return client.get(handle, batches[0], _names(columns))
 
     def get_many(
@@ -119,7 +119,7 @@ class TableIO:
         an Arrow table or a DataFrame in which a key without a row is a row of nulls."""
         _check(return_type)
         client, handle = self._io()
-        batches, _ = _arrow(keys)
+        batches, _ = _arrow(keys, self._schema)
         if not batches:
             key = list(self.primary_key)
             batches = [pa.RecordBatch.from_arrays([pa.nulls(0)] * len(key), names=key)]
@@ -186,7 +186,7 @@ class TableIO:
     ) -> int:
         client, handle = self._io()
         keeps_stored = operation in ("update", "upsert")
-        batches, from_dicts = _arrow(rows, refuse_none=keeps_stored)
+        batches, from_dicts = _arrow(rows, self._schema, refuse_none=keeps_stored)
         for batch in batches:
             for column in reserved:
                 if column in batch.schema.names:
@@ -212,18 +212,21 @@ def _names(columns: Sequence[str] | None) -> list[str] | None:
     return None if columns is None else list(columns)
 
 
-def _arrow(rows: Any, refuse_none: bool = False) -> tuple[list[pa.RecordBatch], bool]:
+def _arrow(
+    rows: Any, schema: TableSchema, refuse_none: bool = False
+) -> tuple[list[pa.RecordBatch], bool]:
     """Rows in any accepted form as record batches, and whether they were given as dicts.
 
-    With `refuse_none`, a None in a dict row raises ValueError."""
+    A frame or an Arrow table keeps its types. The values of dicts get the Arrow type of their
+    column in `schema`. With `refuse_none`, a None in a dict row raises ValueError."""
     if isinstance(rows, pa.RecordBatch):
         return [rows], False
     if isinstance(rows, pa.Table):
         return rows.combine_chunks().to_batches(), False
     if type(rows).__module__.partition(".")[0] == "pandas":
-        return _arrow(pa.Table.from_pandas(rows, preserve_index=False))
+        return _arrow(pa.Table.from_pandas(rows, preserve_index=False), schema)
     if hasattr(rows, "__arrow_c_stream__"):
-        return _arrow(pa.table(rows))
+        return _arrow(pa.table(rows), schema)
     rows = [rows] if isinstance(rows, Mapping) else list(rows)
     names: dict[str, None] = {}
     for position, row in enumerate(rows):
@@ -243,11 +246,73 @@ def _arrow(rows: Any, refuse_none: bool = False) -> tuple[list[pa.RecordBatch], 
         return [], True
     arrays = []
     for name in names:
-        try:
-            arrays.append(pa.array([row.get(name) for row in rows]))
-        except (pa.ArrowInvalid, pa.ArrowTypeError) as error:
-            raise TypeError(f"column {name!r}: {error}") from error
+        values = [row.get(name) for row in rows]
+        column_type = schema.column(name).type if schema.has_column(name) else None
+        arrays.append(_array(name, values, column_type))
     return [pa.RecordBatch.from_arrays(arrays, names=list(names))], True
+
+
+def _array(name: str, values: list[Any], column_type: ColumnType | None) -> pa.Array:
+    """Python values of one column as an Arrow array of the column's type.
+
+    The column's type is used when every value is of the Python type that goes with it, so
+    that the largest unsigned integer, a Decimal of fewer digits or a datetime with a zone is
+    taken as the column means it. Other values get the type pyarrow infers, and the native
+    core says whether the column can take them: a typed conversion would cut a float to an
+    integer and a datetime to a date without a word."""
+    typed = None if column_type is None else _arrow_type(column_type)
+    if typed is not None:
+        arrow_type, classes = typed
+        fitting = all(
+            value is None
+            or (isinstance(value, classes) and not _is_time_for_a_date(value, arrow_type))
+            for value in values
+        )
+        if fitting:
+            try:
+                return pa.array(values, type=arrow_type)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+                pass
+    try:
+        return pa.array(values)
+    except OverflowError as error:
+        raise ValueError(f"column {name!r}: {error}") from error
+    except (pa.ArrowInvalid, pa.ArrowTypeError) as error:
+        raise TypeError(f"column {name!r}: {error}") from error
+
+
+def _is_time_for_a_date(value: Any, arrow_type: pa.DataType) -> bool:
+    # A datetime is a date to isinstance.
+    return arrow_type == pa.date32() and isinstance(value, datetime.datetime)
+
+
+def _arrow_type(column_type: ColumnType) -> tuple[pa.DataType, tuple[type, ...]] | None:
+    """The Arrow type for Python values of a column, and the Python classes it is used for."""
+    kind = column_type.kind
+    if kind in ("integer", "year"):
+        widest = pa.uint64() if column_type.unsigned and column_type.bits == 64 else pa.int64()
+        return widest, (int,)
+    if kind in ("float", "double"):
+        return pa.float64(), (float, int)
+    if kind == "decimal":
+        precision, scale = column_type.precision, column_type.scale
+        wide = pa.decimal128 if precision <= 38 else pa.decimal256
+        return wide(precision, scale), (decimal.Decimal, int)
+    if kind in ("string", "text"):
+        return pa.string(), (str,)
+    if kind in ("binary", "blob"):
+        return pa.binary(), (bytes, bytearray)
+    if kind == "date":
+        return pa.date32(), (datetime.date,)
+    if kind == "datetime":
+        return pa.timestamp("us"), (datetime.datetime,)
+    if kind == "timestamp":
+        return pa.timestamp("us", tz="UTC"), (datetime.datetime,)
+    if kind == "time":
+        return pa.time64("us"), (datetime.time,)
+    if kind == "boolean":
+        return pa.bool_(), (bool,)
+    return None
 
 
 def _each(batches: list[pa.RecordBatch], send: Callable[[pa.RecordBatch], int]) -> int:

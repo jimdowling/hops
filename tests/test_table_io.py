@@ -10,7 +10,7 @@ import pyarrow as pa
 import pytest
 
 import hops
-from hops._table_io import _each
+from hops._table_io import _arrow, _each
 from hops.schema import Ring, TableSchema
 from rest_standin import Standin
 
@@ -101,6 +101,133 @@ def test_values_are_converted_by_the_column_type(server):
         "price": Decimal("12.50"),
         "day": dt.date(2026, 1, 2),
     }
+
+
+TYPED = {
+    "id": "bigint unsigned",
+    "price": "decimal(10,2)",
+    "day": "date",
+    "at": "datetime(6)",
+    "seen": "timestamp(6)",
+    "n": "int",
+    "raw": "varbinary(16)",
+    "score": "double",
+}
+
+
+def typed(server):
+    return server.connection().table("typed", schema=TYPED, primary_key=["id"])
+
+
+def columns_written(body):
+    return {column["column"]: column["value"] for column in body["writeColumns"]}
+
+
+def test_python_values_get_the_arrow_type_of_their_column(server):
+    naive = dt.datetime(2026, 1, 2, 3, 4, 5, 6)
+    aware = naive.replace(tzinfo=dt.timezone(dt.timedelta(hours=2)))
+    rows = [
+        {"id": 2**64 - 1, "price": Decimal("12.5"), "day": dt.date(2026, 1, 2), "raw": b"ab"},
+        {"id": 1, "price": 7, "at": naive, "seen": naive},
+        {"id": 2, "at": aware, "seen": aware},
+    ]
+    [batch], from_dicts = _arrow(rows, typed(server).schema)
+    assert from_dicts
+    assert dict(zip(batch.schema.names, batch.schema.types)) == {
+        "id": pa.uint64(),
+        "price": pa.decimal128(10, 2),
+        "day": pa.date32(),
+        "raw": pa.binary(),
+        "at": pa.timestamp("us"),
+        "seen": pa.timestamp("us", tz="UTC"),
+    }
+
+
+def test_python_values_are_written_as_their_column_means_them(server):
+    table = typed(server)
+    naive = dt.datetime(2026, 1, 2, 3, 4, 5, 6)
+    aware = naive.replace(tzinfo=dt.timezone(dt.timedelta(hours=2)))
+    server.written(200, 200)
+    table.insert(
+        [
+            {"id": 2**64 - 1, "price": Decimal("12.5"), "day": dt.date(2026, 1, 2), "at": naive},
+            {"id": 1, "price": 7, "seen": naive},
+        ]
+    )
+    server.written(200)
+    table.insert({"id": 2, "at": aware, "seen": aware})
+    first, second = bodies(server.requests[0])
+    assert first["filters"] == [{"column": "id", "value": 2**64 - 1}]
+    assert columns_written(first) == {
+        "price": "12.50",
+        "day": "2026-01-02",
+        "at": "2026-01-02 03:04:05.000006",
+    }
+    # A datetime without a zone is taken as UTC by a TIMESTAMP column.
+    assert columns_written(second) == {"price": "7.00", "seen": "2026-01-02 03:04:05.000006"}
+    # One with a zone is written as its UTC time, to a DATETIME column too.
+    assert columns_written(bodies(server.requests[1])[0]) == {
+        "at": "2026-01-02 01:04:05.000006",
+        "seen": "2026-01-02 01:04:05.000006",
+    }
+
+
+def test_the_largest_unsigned_key_addresses_a_row(server):
+    connection = server.connection()
+    table = connection.table("typed", schema=TYPED, primary_key=["id"])
+    largest = {"id": 2**64 - 1}
+    server.reply("Not Found", 404)
+    assert table.get(largest) is None
+    server.found(None, {"n": 1})
+    assert table.get_many([largest, {"id": 0}], ["n"]) == [None, {"n": 1}]
+    server.written(200)
+    assert table.delete(largest) == 1
+    server.found({"n": 2})
+    assert connection._batch_read([(table, largest, ["n"])]) == [{"n": 2}]
+    filters = [{"column": "id", "value": 2**64 - 1}]
+    assert server.requests[0].json["filters"] == filters
+    for request in server.requests[1:]:
+        assert request.operations[0]["body"]["filters"] == filters
+        assert b'"value":18446744073709551615}' in request.body
+
+
+def test_values_of_another_python_type_are_left_to_the_native_core(server):
+    table = typed(server)
+    server.written(200)
+    table.insert(
+        {
+            "id": 1,
+            "price": 12.5,
+            "day": "2026-01-02",
+            "at": dt.date(2026, 1, 2),
+            "n": 3.0,
+            "score": 2,
+        }
+    )
+    assert columns_written(bodies(server.requests[0])[0]) == {
+        "price": "12.5",
+        "day": "2026-01-02",
+        "at": "2026-01-02 00:00:00.000000",
+        "n": 3,
+        "score": 2.0,
+    }
+    for row, message in [
+        ({"id": 1, "n": 1.5}, "row 0, column 'n': 1.5 is not a whole number"),
+        ({"id": 1, "day": dt.datetime(2026, 1, 2, 3)}, "column 'day' is a date: it cannot take"),
+        ({"id": 1, "raw": "text"}, "column 'raw' is a binary: it cannot take Arrow Utf8"),
+        ({"id": 2**64, "n": 1}, "column 'id': Python int too large"),
+        ({"id": -1, "n": 1}, "column 'id': .*-1"),
+        ({"id": 1, "price": Decimal("1.005")}, None),
+    ]:
+        if message is None:
+            server.written(200)
+            table.insert(row)
+            continue
+        with pytest.raises(ValueError, match=message):
+            table.insert(row)
+    # More decimals than the column has are for the server to refuse or to round.
+    assert columns_written(bodies(server.requests[1])[0]) == {"price": "1.005"}
+    assert len(server.requests) == 2
 
 
 def test_upsert_update_and_delete_use_their_operations(server):

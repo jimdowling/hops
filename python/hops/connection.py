@@ -244,7 +244,7 @@ class Connection:
         parts = [
             (
                 table._handle(self._native),
-                _arrow(keys)[0][0],
+                _arrow(keys, table.schema)[0][0],
                 None if wanted is None else list(wanted),
             )
             for (_, wanted), (table, _, keys) in groups.items()
