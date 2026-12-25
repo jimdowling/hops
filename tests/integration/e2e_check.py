@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Writes rows through a REST server, reads them as feature vectors, waits until lakeSync
 has copied them into Iceberg tables and reads the same feature views from there. Every value
-read is compared with one computed here from the rows written.
+read is compared with one computed here from the rows written. A view with transformation
+functions has to give the same values online and offline, also after it is saved and loaded.
 
 Not part of the unit tests: it needs a running REST server in MySQL authentication mode, at
 least RonDB 26.10.2, and a database with these tables,
@@ -48,6 +49,7 @@ environment:
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 import pathlib
 import statistics
@@ -59,11 +61,13 @@ from decimal import Decimal
 
 import pandas
 import pyarrow as pa
+import pyarrow.compute as pc
 
 import hops
 from hops import errors
 from hops.resolve import resolve
 from hops.sql.source import CHECKPOINT, DELETE, OPERATION, SEQUENCE
+from hops.transformation import TransformationError, TransformationStatistics
 
 HOST = os.environ["HOPS_CHECK_HOST"]
 PORT = int(os.environ.get("HOPS_CHECK_PORT", "4406"))
@@ -218,6 +222,21 @@ TRAINING = [
     "c_updated",
     "c_country",
     "c_tier",
+]
+PLAIN = [*TRAINING, "amount_per_tier"]
+MODEL = [
+    "user_id",
+    "ts",
+    "p_updated",
+    "p_tier",
+    "p_score",
+    "c_updated",
+    "c_tier",
+    "amount_per_tier",
+    "p_score_scaled",
+    "p_age_hours",
+    "p_stale",
+    "c_country_code",
 ]
 
 
@@ -436,6 +455,56 @@ def history_view(db, t, windowed):
     return db.create_feature_view("fraud_history", 1, query, labels=["is_fraud"])
 
 
+OF_X = TransformationStatistics("x")
+OF_COUNTRY = TransformationStatistics("c_country")
+
+
+@hops.udf(float, mode="python")
+def amount_per_tier(tx_amount, c_tier):
+    if tx_amount is None or c_tier is None:
+        return None
+    return float(tx_amount) / (c_tier + 1)
+
+
+@hops.udf(float, mode="pandas")
+def scaled(x, statistics=OF_X):
+    return (x - statistics.x.mean) / statistics.x.std_dev
+
+
+@hops.udf([float, bool], mode="arrow")
+def profile_age(ts, p_updated):
+    age = pc.microseconds_between(p_updated, ts)
+    return pc.divide(pc.cast(age, pa.float64()), 3.6e9), pc.greater(age, 86_400_000_000)
+
+
+@hops.udf(int, drop=["c_country"], mode="python")
+def country_code(c_country, statistics=OF_COUNTRY):
+    known = statistics.c_country.unique_values
+    if c_country is None:
+        return None
+    return known.index(c_country) if c_country in known else -1
+
+
+def model_view(db, t):
+    """The fraud view as a model is given it. The amount of the payment in question comes
+    with a request; for a label it is that of the user's newest transaction at the label's
+    time, which only training data reads."""
+    payment = t.tx.table.select(["amount"])
+    return db.create_feature_view(
+        "fraud_model",
+        1,
+        fraud_query(t).join(payment, on=["user_id"], prefix="tx_"),
+        labels=["is_fraud"],
+        training_helper_columns=["tx_amount"],
+        on_demand_functions=[amount_per_tier],
+        transformation_functions=[
+            scaled("p_score").alias("p_score_scaled"),
+            profile_age.alias("p_age_hours", "p_stale"),
+            country_code.alias("c_country_code"),
+        ],
+    )
+
+
 def folded(t, user_id, at, window):
     """What the transactions of a user fold into at the time `at`, from the rows written:
     the aggregates of those in `window` up to it, both ends included, or of all up to it
@@ -532,6 +601,65 @@ def history_rows(t, windowed, start=None, end=None):
             rows[key]["d30_amount_sum"] = recent["amount_sum"]
         rows[key]["is_fraud"] = row["is_fraud"]
     return rows
+
+
+def paid(t, user_id, at):
+    """The amount of the user's newest transaction at the time `at`, None without one."""
+    newest = folded(t, user_id, at, None)["transactions_collect"][:1]
+    return newest[0]["amount"] if newest else None
+
+
+def model_rows(t):
+    """The rows of the model view by label key, from the rows written, as they are before
+    its model-dependent functions."""
+    rows = {}
+    for key, row in training_rows(t).items():
+        amount, tier = paid(t, *key), row["c_tier"]
+        rows[key] = {name: row[name] for name in TRAINING}
+        rows[key]["amount_per_tier"] = (
+            None if amount is None or tier is None else float(amount) / (tier + 1)
+        )
+        rows[key]["is_fraud"] = row["is_fraud"]
+    return rows
+
+
+def summary(values):
+    """The statistics of a feature with the values `values`, as a view holds them."""
+    held = [value for value in values if value is not None]
+    found = {
+        "count": len(held),
+        "num_null_values": len(values) - len(held),
+        "num_non_null_values": len(held),
+        "completeness": len(held) / len(values),
+    }
+    if all(isinstance(value, float) for value in held):
+        found["min"], found["max"], found["sum"] = min(held), max(held), math.fsum(held)
+        found["mean"], found["std_dev"] = statistics.fmean(held), statistics.stdev(held)
+    else:
+        found["exact_num_distinct_values"] = len(set(held))
+        found["unique_values"] = sorted(set(held))
+    return found
+
+
+def modelled(row, fitted):
+    """A row of `model_rows` after the model-dependent functions, computed here with the
+    statistics `fitted`."""
+    score, countries = fitted["p_score"], fitted["c_country"]["unique_values"]
+    country = row["c_country"]
+    age = None if row["p_updated"] is None else row["ts"] - row["p_updated"]
+    code = None
+    if country is not None:
+        code = countries.index(country) if country in countries else -1
+    return {
+        **{name: row[name] for name in MODEL if name in row},
+        "p_score_scaled": None
+        if row["p_score"] is None
+        else (row["p_score"] - score["mean"]) / score["std_dev"],
+        "p_age_hours": None if age is None else age / dt.timedelta(hours=1),
+        "p_stale": None if age is None else age > dt.timedelta(days=1),
+        "c_country_code": code,
+        "is_fraud": row["is_fraud"],
+    }
 
 
 def same(read, wanted, what):
@@ -724,6 +852,106 @@ def history(db, lake, t):
             same(bounded[key], row, f"bounded label of user {key[0] - FIRST} at {key[1]}, {form}")
 
 
+def transformed(db, lake, t):
+    """Training data of the model view: the statistics are those of the training part of a
+    split, and both parts and batch data are transformed with them."""
+    fv = model_view(db, t)
+    assert fv.request_parameters == ("tx_amount",), fv.request_parameters
+    assert [feature.name for feature in fv.transformed_features] == MODEL
+
+    plain = model_rows(t)
+    features, labels = fv.training_data(offline=lake, return_type="arrow", transformed=False)
+    assert features.column_names == PLAIN and labels.column_names == ["is_fraud"]
+    read = by_label(features, labels)
+    assert sorted(read) == sorted(plain), sorted(read)
+    for key, row in plain.items():
+        same(read[key], row, f"untransformed label of user {key[0] - FIRST} at {key[1]}")
+    assert fv.statistics == {}, fv.statistics
+
+    parts = fv.train_test_split(0.25, offline=lake, seed=1, return_type="arrow")
+    x_train, x_test, y_train, y_test = parts
+    assert x_train.column_names == x_test.column_names == MODEL, x_train.column_names
+    assert y_train.column_names == y_test.column_names == ["is_fraud"]
+    train, test = by_label(x_train, y_train), by_label(x_test, y_test)
+    assert len(test) == len(plain) // 4 and not set(train) & set(test)
+    assert sorted({**train, **test}) == sorted(plain)
+
+    fitted = fv.statistics
+    assert sorted(fitted) == ["c_country", "p_score"], sorted(fitted)
+    for name, held in fitted.items():
+        wanted = summary([plain[key][name] for key in train])
+        assert sorted(held) == sorted(wanted), f"the statistics of {name} are {sorted(held)}"
+        for statistic, value in wanted.items():
+            got = held[statistic]
+            # A sum of floats depends on the order they are added in.
+            near = isinstance(value, float) and math.isclose(got, value, rel_tol=1e-12)
+            assert near or (got == value and type(got) is type(value)), (
+                f"the {statistic} of {name} in the training part is {got!r}, not {value!r}"
+            )
+    scores = [row["p_score"] for row in plain.values() if row["p_score"] is not None]
+    assert fitted["p_score"]["count"] < len(scores), fitted["p_score"]
+
+    for part, rows in (("training", train), ("test", test)):
+        for key, row in rows.items():
+            wanted = modelled(plain[key], fitted)
+            same(row, wanted, f"{part} label of user {key[0] - FIRST} at {key[1]}")
+    again = fv.train_test_split(0.25, offline=lake, seed=1, return_type="arrow")
+    assert [part.to_pylist() for part in again] == [part.to_pylist() for part in parts]
+    assert fv.statistics == fitted
+
+    # Batch data is read without the labels and transformed like the rows of a split.
+    trained = {**train, **test}
+    batch = fv.get_batch_data(offline=lake, return_type="arrow")
+    assert batch.column_names == MODEL, batch.column_names
+    for row in batch.to_pylist():
+        key = (row["user_id"], row["ts"])
+        wanted = {name: trained[key][name] for name in MODEL}
+        same(row, wanted, f"batch row of user {key[0] - FIRST} at {key[1]}")
+    assert batch.num_rows == len(trained)
+    return fv, plain, trained
+
+
+def served(db, fv, plain, trained, lake, t):
+    """The model view online gives a label the values it was trained with, and so does the
+    view loaded from a file."""
+    # A profile is read by its key, and the customer row as it is now: left out are the
+    # labels that saw no profile, or not the customer row of now.
+    keys = [key for key, row in plain.items() if None not in (row["p_updated"], row["c_updated"])]
+    assert len(keys) > len(BULK) and (U4, MOMENT) in keys and (U2, ago(days=2)) not in keys
+    entries = [
+        {"user_id": user, "ts": at, "p_updated": plain[user, at]["p_updated"]} for user, at in keys
+    ]
+    payments = [{"tx_amount": paid(t, *key)} for key in keys]
+    assert None in [given["tx_amount"] for given in payments] and paid(t, U4, MOMENT) == 8
+
+    vectors = fv.get_feature_vectors(entries, request_parameters=payments)
+    for key, read in zip(keys, vectors, strict=True):
+        wanted = {name: trained[key][name] for name in MODEL}
+        what = f"served label of user {key[0] - FIRST} at {key[1]}"
+        same(dict(zip(MODEL, read, strict=True)), wanted, what)
+    untransformed = fv.get_feature_vectors(entries, request_parameters=payments, transform=False)
+    for key, read in zip(keys, untransformed, strict=True):
+        wanted = {name: plain[key][name] for name in PLAIN}
+        what = f"untransformed served label of user {key[0] - FIRST} at {key[1]}"
+        same(dict(zip(PLAIN, read, strict=True)), wanted, what)
+
+    assert fv.get_feature_vector(entries[0], request_parameters=payments[0]) == vectors[0]
+    frame = fv.get_feature_vectors(entries, request_parameters=payments, return_type="pandas")
+    assert list(frame.columns) == MODEL and frame["p_stale"].tolist() == [
+        vector[MODEL.index("p_stale")] for vector in vectors
+    ], frame
+    # The transactions are not read for a vector.
+    raised(TransformationError, lambda: fv.get_feature_vector(entries[0]))
+
+    loaded = reloaded(db, fv)
+    assert loaded.statistics == fv.statistics
+    assert loaded.transformation_functions[0].udf.function is not scaled.function
+    assert loaded.get_feature_vectors(entries, request_parameters=payments) == vectors
+    # Read whole, the rows are still transformed with the statistics of the training part.
+    read = by_label(*loaded.training_data(offline=lake, return_type="arrow"))
+    assert read == trained, sorted(read)
+
+
 def pushed(db, lake, t):
     """A filter and a limit are part of the offline statement."""
     tx = t.tx.table
@@ -824,6 +1052,7 @@ def main():
     spend = spend_view(db, t)
     fraud = fraud_view(db, t)
     loaded = []
+    model = []
     sections = [
         ("writes", lambda: write(t)),
         ("online reads", lambda: loaded.append(online(db, spend, t))),
@@ -831,6 +1060,8 @@ def main():
         ("offline batch", lambda: batch(spend, loaded[0], lake, t)),
         ("training data", lambda: training(db, fraud, lake, t)),
         ("training data with history", lambda: history(db, lake, t)),
+        ("transformed training data", lambda: model.append(transformed(db, lake, t))),
+        ("transformed vectors", lambda: served(db, *model[0], lake, t)),
         ("filter and limit", lambda: pushed(db, lake, t)),
         ("filtered aggregate", lambda: filtered(db, lake, t)),
         ("timing", lambda: timing(db, spend, fraud, lake, t)),
