@@ -1,5 +1,6 @@
 # Copyright 2026 Hopsworks AB
 # SPDX-License-Identifier: Apache-2.0
+import pathlib
 import re
 import sqlite3
 import threading
@@ -934,6 +935,13 @@ class TestRequestsAtOnce:
         assert [vector["tx_collect"][0]["amount"] for vector in vectors] == list(range(1, 41))
         # The pool's threads and the calling thread.
         assert 1 < slow.most <= serving.MAX_PARALLEL + 1
+
+    def test_the_requests_of_one_read_fit_the_connections_the_client_keeps_open(self):
+        """A request beyond them opens a connection, which is closed when it is done."""
+        native = pathlib.Path(__file__).parent.parent / "src" / "python.rs"
+        kept = int(re.search(r"const MAX_IDLE: usize = (\d+);", native.read_text()).group(1))
+
+        assert serving.MAX_PARALLEL + 1 <= kept
 
     def test_a_read_goes_on_when_the_pool_is_busy(self, monkeypatch):
         release = threading.Event()

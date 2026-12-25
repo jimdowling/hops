@@ -63,9 +63,14 @@ Key = tuple[Any, ...]
 # every read of the process. A request was measured at about a millisecond,
 # nearly all of it waiting for the server. Sent one after the other, the six
 # requests of one vector took 7.5 ms and a batch with a collect over 200
-# entities 223 ms; sent at once, 4 ms and 60 to 90 ms. 8 is the number of idle
-# connections the client keeps open.
-MAX_PARALLEL = 8
+# entities 223 ms; sent at once, 4 ms and 60 to 90 ms.
+#
+# One less than the idle connections the client keeps open (MAX_IDLE in
+# src/python.rs), since the calling thread sends as well: a request beyond
+# them opens a connection, with its TLS handshake, that is closed when it is
+# done. With 8 threads a batch of 8 entities with a collect took 45 ms, with 7
+# it takes 2 ms.
+MAX_PARALLEL = 7
 _pool: ThreadPoolExecutor | None = None
 _pool_lock = threading.Lock()
 
