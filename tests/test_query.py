@@ -19,6 +19,7 @@ from hops.errors import (
     AmbiguousFeatureError,
     CollectInvalidNError,
     FeatureNotFoundError,
+    JoinKeyConflictError,
     JoinPrefixError,
     UnsupportedJoinTypeError,
 )
@@ -123,6 +124,16 @@ class TestFeatures:
 
         assert str(e_info.value) == Query.ERROR_MESSAGE_FEATURE_AMBIGUOUS.format("id")
 
+    def test_a_feature_taken_from_the_query_knows_its_join(self):
+        first, second = fg2.select(["tf1_name"]), fg2.select(["tf1_name"])
+        q = fg1.select(["label"]).join(first, prefix="a_").join(second, prefix="b_")
+
+        assert q["label"]._occurrence is q
+        assert q["a_tf1_name"]._occurrence is q.joins[0]
+        assert q["b_tf1_name"]._occurrence is q.joins[1]
+        assert q["b_tf1_name"].name == "tf1_name"
+        assert fg2["tf1_name"]._occurrence is None
+
     def test_get_feature_in_a_nested_join(self):
         q = fg1.select(["label"]).join(fg2.select(["tf1_name"]).join(fg3.select(["tf3_name"])))
 
@@ -226,6 +237,18 @@ class TestJoin:
 
         assert j.left_on == ["label"]
         assert j.right_on == ["id"]
+
+    @pytest.mark.parametrize(
+        "keys",
+        [
+            {"on": ["id"], "right_on": ["tf1_name"]},
+            {"on": ["id"], "left_on": ["label"]},
+            {"on": ["id"], "left_on": ["label"], "right_on": ["id"]},
+        ],
+    )
+    def test_on_does_not_go_with_left_on_or_right_on(self, keys):
+        with pytest.raises(JoinKeyConflictError, match="not both"):
+            fg1.select_all().join(fg2.select_all(), **keys)
 
     def test_from_dict(self):
         document = fg1.select_all().join(fg2.select_all(), on=["id"], prefix="p_").to_dict()
@@ -475,6 +498,13 @@ class TestAggregate:
             "*": ["count"],
         }
         assert round_trip(q)._aggregate == q._aggregate
+
+    def test_a_single_feature_key_is_kept_to_the_letter(self):
+        # A column name can start with a space; only the spaces around the
+        # commas of a list of features are not part of a name.
+        q = fg1.select_all().aggregate({" amount": ["sum"], "a , b": ["greatest"]})
+
+        assert q._aggregate == {" amount": ["sum"], "a,b": ["greatest"]}
 
     def test_aggregate_keys_spelled_two_ways_keep_every_function(self):
         q = fg1.select_all().aggregate({"a,b": ["greatest"], "a, b": ["least", "GREATEST"]})

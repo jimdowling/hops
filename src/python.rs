@@ -27,12 +27,15 @@ use crate::client::{Client, Options};
 use crate::convert::{self, Cell, Cells, Column, Kind, Row};
 use crate::ops::{self, Read, Write};
 
-/// Half of the 1 MiB the server takes in one request by default (`MaxHttpReqSize`).
-const BATCH_BYTES: usize = 512 * 1024;
+/// What the server takes in one request by default (`MaxHttpReqSize`).
+const REQUEST_BYTES: usize = 1024 * 1024;
+/// Half of that: the size at which a batch request is closed.
+const BATCH_BYTES: usize = REQUEST_BYTES / 2;
 const MAX_IDLE: usize = 8;
 
-/// A column as Python gives it: name, kind name, bits, unsigned, precision, scale.
-type ColumnSpec = (String, String, u8, bool, u8, u8);
+/// A column as Python gives it: name, kind name, bits, unsigned, precision, scale, and for a
+/// string its character set, empty when not known.
+type ColumnSpec = (String, String, u8, bool, u8, u8, String);
 
 /// The rows of one reply, in the form the caller asked for.
 enum Output {
@@ -41,6 +44,9 @@ enum Output {
 }
 
 static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+const INTERRUPTED_WRITE: &str = "A write was under way when this was raised: it may or may not \
+    have been applied, and was not sent again. Read the rows to find out.";
 
 thread_local! {
     // What a signal handler raised while this thread's call waited for a reply.
@@ -71,13 +77,23 @@ fn run<T: Send>(
 fn raise(py: Python<'_>, error: ops::Error) -> PyErr {
     let (class, status, message, failed) = match error {
         ops::Error::Invalid(message) => return PyValueError::new_err(message),
-        ops::Error::Interrupted => {
-            return SIGNALLED
+        ops::Error::Interrupted { write } => {
+            let signalled = SIGNALLED
                 .with_borrow_mut(Option::take)
                 .unwrap_or_else(|| PyKeyboardInterrupt::new_err(()));
+            if write {
+                // What the handler raised goes on unchanged, Ctrl-C as KeyboardInterrupt. A
+                // note is the place for more; Python before 3.11 has none, and is left out.
+                let _ = signalled
+                    .value(py)
+                    .call_method1("add_note", (INTERRUPTED_WRITE,));
+            }
+            return signalled;
         }
         ops::Error::Unavailable(message) => ("UnavailableError", 0, message, Vec::new()),
         ops::Error::UnknownOutcome(message) => ("UnknownOutcomeError", 0, message, Vec::new()),
+        // Not an UnavailableError, which says that trying again is safe.
+        ops::Error::Partial { status, message } => ("RonDBError", status, message, Vec::new()),
         ops::Error::Status {
             status,
             message,
@@ -119,8 +135,8 @@ fn seconds(timeout: Option<f64>) -> PyResult<Option<Duration>> {
 }
 
 fn column(spec: ColumnSpec) -> PyResult<Column> {
-    let (name, kind, bits, unsigned, precision, scale) = spec;
-    let kind = Kind::new(&kind, bits, unsigned, precision, scale)
+    let (name, kind, bits, unsigned, precision, scale, charset) = spec;
+    let kind = Kind::new(&kind, bits, unsigned, precision, scale, &charset)
         .map_err(|error| PyValueError::new_err(format!("column '{name}': {error}")))?;
     Ok(Column { name, kind })
 }
@@ -133,8 +149,8 @@ struct PyTable {
 
 #[pymethods]
 impl PyTable {
-    /// Each column is `(name, kind, bits, unsigned, precision, scale)`, with `kind` a kind name
-    /// of `hops.schema` and the numbers those of its `ColumnType`.
+    /// Each column is `(name, kind, bits, unsigned, precision, scale, charset)`, with `kind` a
+    /// kind name of `hops.schema` and the rest as in its `ColumnType`.
     #[new]
     fn new(
         database: String,
@@ -169,9 +185,11 @@ impl PyClient {
     /// login is sent. `ca_pem` holds the certificate authorities to verify the server against,
     /// in place of the built-in Mozilla roots. `timeout`, in seconds, bounds each request of a
     /// call that gives none. A batch request holds at most `batch_rows` rows and about
-    /// `batch_bytes` bytes.
+    /// `batch_bytes` bytes. A row that alone makes a request above `max_request_bytes`, which
+    /// is to be what the server takes (`MaxHttpReqSize`), raises ValueError. A login is sent
+    /// only to an `https` address or to this machine.
     #[new]
-    #[pyo3(signature = (base_url, user, password, ca_pem, verify, timeout, batch_rows, batch_bytes=BATCH_BYTES, max_idle=MAX_IDLE))]
+    #[pyo3(signature = (base_url, user, password, ca_pem, verify, timeout, batch_rows, batch_bytes=BATCH_BYTES, max_idle=MAX_IDLE, max_request_bytes=REQUEST_BYTES))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         base_url: &str,
@@ -183,6 +201,7 @@ impl PyClient {
         batch_rows: usize,
         batch_bytes: usize,
         max_idle: usize,
+        max_request_bytes: usize,
     ) -> PyResult<Self> {
         let options = Options {
             credentials: user.map(|user| (user, password.unwrap_or(""))),
@@ -191,6 +210,7 @@ impl PyClient {
             timeout: seconds(Some(timeout))?.unwrap_or_default(),
             batch_rows,
             batch_bytes,
+            request_bytes: max_request_bytes,
             max_idle,
             interrupted: signal_raised,
         };
@@ -364,7 +384,7 @@ impl PyClient {
     }
 
     /// Runs a RonSQL statement, a SELECT, in `database`. `types` gives the types of result
-    /// columns as `(name, kind, bits, unsigned, precision, scale)`; a column it does not name
+    /// columns as the columns of a `Table` are given; a column it does not name
     /// is read by the shape of its values. Returns the rows as a list of dicts, or with `arrow`
     /// as a RecordBatch.
     #[pyo3(signature = (database, query, types=None, arrow=false, timeout=None))]

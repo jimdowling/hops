@@ -17,7 +17,7 @@ import pyarrow as pa
 import pytest
 
 import hops
-from hops.errors import QueryError
+from hops.errors import LiteralError, QueryError
 from hops.offline import CatalogOffline, Offline, TableOffline
 from hops.resolve import resolve
 from hops.sql.naming import APPEND, MIRROR, Relation
@@ -292,10 +292,25 @@ class TestCatalogOffline:
             hops.offline("https://catalog.example", "wh", s3_secret_key="x")
 
     def test_a_warehouse_name_cannot_carry_a_statement(self, stand_in):
-        with pytest.raises(ValueError, match="cannot be part of a statement"):
+        with pytest.raises(LiteralError, match="control character or a backslash"):
             hops.offline("https://catalog.example", "wh\n; DROP").connect()
         hops.offline("https://catalog.example", "o'hare").connect()
         assert stand_in.executed[-1][0].startswith("ATTACH 'o''hare' AS lake")
+
+    @pytest.mark.parametrize("value", ["a\\b", "w" * 1025], ids=["backslash", "too long"])
+    def test_what_is_attached_is_refused_like_a_literal_of_a_query(self, stand_in, value):
+        for arguments in (
+            {"catalog_uri": "https://catalog.example", "warehouse": value},
+            {"catalog_uri": f"https://{value}", "warehouse": "wh"},
+            {
+                "catalog_uri": "https://catalog.example",
+                "warehouse": "wh",
+                "access_delegation_mode": value,
+            },
+        ):
+            with pytest.raises(LiteralError):
+                hops.offline(**arguments).connect()
+        assert not any(statement.startswith("ATTACH") for statement, _ in stand_in.executed)
 
     def test_a_table_is_found_under_its_database_and_name(self, stand_in):
         offline = catalog(
@@ -314,7 +329,7 @@ class TestCatalogOffline:
         assert offline.relation(accounts) == Relation(("lake", "shop", "accounts"), APPEND, 12)
         assert offline.relation(owners) == Relation(("lake", "crm", "owners"), MIRROR, 5)
         # A table lakeSync has created and not written to yet has no snapshot.
-        assert offline.relation(empty) == Relation(("lake", "shop", "empty"), MIRROR, None)
+        assert offline.relation(empty) == Relation(("lake", "shop", "empty"), MIRROR, empty=True)
         assert stand_in.asked[:2] == [
             'DESCRIBE "lake"."shop"."accounts"',
             (
@@ -361,6 +376,72 @@ class TestCatalogOffline:
             'ON "fg1"."owner" = "fg0"."owner"'
         )
         assert offline.snapshots == {("shop", "accounts"): 12, ("shop", "owners"): 5}
+
+    def test_a_table_without_a_snapshot_is_read_as_no_rows(self, stand_in, monkeypatch):
+        # A first snapshot committed after the lookup is not read either.
+        offline = catalog()
+        statements = []
+        monkeypatch.setattr(
+            CatalogOffline, "execute", lambda self, statement: statements.append(statement)
+        )
+        empty = table("shop", "empty", {"id": "bigint", "v": "int"}, ["id"])
+
+        offline.read(resolve(empty.select(["v"])))
+
+        assert statements == [
+            (
+                'SELECT "fg0"."v" AS "v"\nFROM (SELECT "v"\nFROM "lake"."shop"."empty"\n'
+                'WHERE 1 = 0) AS "fg0"'
+            )
+        ]
+        assert offline.snapshots == {("shop", "empty"): None}
+
+
+class Moving(Offline):
+    """Offline tables whose every lookup finds a newer snapshot, all of them
+    kept in one Iceberg table."""
+
+    def __init__(self):
+        super().__init__()
+        self.lookups = 0
+        self.statements = []
+
+    def relation(self, table):
+        self.lookups += 1
+        return Relation(("lake", "shop", "both"), MIRROR, 10 + self.lookups)
+
+    def execute(self, statement):
+        self.statements.append(statement)
+
+
+class TestOneSnapshotOfATable:
+    first = table("shop", "first", {"id": "bigint", "x": "int"}, ["id"])
+    second = table("shop", "second", {"id": "bigint", "y": "int"}, ["id"])
+
+    def test_two_tables_kept_in_one_offline_table_are_read_at_one_snapshot(self):
+        offline = Moving()
+        query = resolve(self.first.select(["x"]).join(self.second.select(["y"]), on=["id"]))
+
+        offline.read(query)
+
+        assert offline.statements[0].count("AT (VERSION => 11)") == 2
+        assert "VERSION => 12" not in offline.statements[0]
+        assert offline.snapshots == {("shop", "first"): 11, ("shop", "second"): 11}
+
+    def test_a_table_read_twice_is_looked_up_once(self):
+        offline = Moving()
+        query = resolve(self.first.select(["x"]).join(self.first.select(["id"]), prefix="again_"))
+
+        offline.read(query)
+
+        assert offline.lookups == 1
+        assert offline.statements[0].count("AT (VERSION => 11)") == 2
+
+    def test_the_naming_of_a_statement_shares_the_snapshot_too(self):
+        naming = Moving().naming([self.first, self.second, self.first])
+
+        assert naming.relation(self.first) == naming.relation(self.second)
+        assert naming.relation(self.first).snapshot == 11
 
 
 def test_spark_reads_a_snapshot_by_its_id():

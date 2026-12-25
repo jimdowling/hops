@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import uuid
@@ -28,6 +29,25 @@ FORMAT_VERSION = 2
 READABLE_VERSIONS = (1, 2)
 
 
+def _own_copy(query: Query) -> Query:
+    """A copy of `query` that calls on the given query, and on the queries
+    joined in it, do not change. Tables, features and filters are shared:
+    nothing changes those in place."""
+    copied = copy.copy(query)
+    copied._left_features = list(query._left_features)
+    copied._joins = []
+    for join in query._joins:
+        joined = copy.copy(join)
+        joined._query = _own_copy(join._query)
+        joined._on = list(join._on)
+        joined._left_on = list(join._left_on)
+        joined._right_on = list(join._right_on)
+        copied._joins.append(joined)
+    if query._aggregate is not None:
+        copied._aggregate = {key: list(names) for key, names in query._aggregate.items()}
+    return copied
+
+
 class FeatureView(FeatureViewOnline, FeatureViewOffline):
     """A query, and which of its features are labels and helper columns.
 
@@ -42,12 +62,14 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
     They are applied to every read, to feature vectors and to batch and
     training data alike: see `hops.transformation.Transformations`.
 
-    The query is resolved when the view is made, so a view that exists is one
-    whose statements can be generated. Raises `hops.errors.QueryError` for a
-    query that does not resolve, `hops.errors.FeatureViewError` for a role
-    given to a name that is not a feature of the query, and
-    `hops.transformation.TransformationError`, which is one of those, for functions that
-    cannot work on the view.
+    The query is copied and resolved when the view is made, so a view that
+    exists is one whose statements can be generated, and it stays the view of
+    the query as it was then: what is done to that query afterwards does not
+    reach the view, its reads or the file it is saved to. Raises
+    `hops.errors.QueryError` for a query that does not resolve,
+    `hops.errors.FeatureViewError` for a role given to a name that is not a
+    feature of the query, and `hops.errors.TransformationError`, which is one
+    of those, for functions that cannot work on the view.
     """
 
     def __init__(
@@ -72,8 +94,10 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         self._version = version
         self._description = description
         self._connection = connection
-        self._query = query
+        # The given query is resolved, not the copy: a feature in a filter can
+        # name the join it was taken from, and does so by the object.
         self._resolved = resolve(query, AliasConvention.PERSISTED)
+        self._query = _own_copy(query)
         by_name = {feature.name: feature for feature in self._resolved.features}
 
         roles = {
@@ -140,7 +164,9 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
 
     @property
     def query(self) -> Query:
-        return self._query
+        """The query of the view as it was when the view was made, as a copy:
+        changing it does not change the view."""
+        return _own_copy(self._query)
 
     @property
     def resolved(self) -> ResolvedQuery:
@@ -230,9 +256,10 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         A transformation function is in it as the text of its definition with
         the import statements it uses, its mode, the features it is bound to,
         the features it drops and the names and types of its outputs; the
-        fitted statistics are in it as they are. Raises
-        `hops.transformation.TransformationError` for a function that cannot be rebuilt
-        from its text: see `Udf.source`.
+        fitted statistics are in it as they are, and so are the snapshots of
+        the last training read (`training_snapshots`). Raises
+        `hops.errors.TransformationError` for a function that cannot be
+        rebuilt from its text: see `Udf.source`.
         """
         return {
             "formatVersion": FORMAT_VERSION,
@@ -248,6 +275,10 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
             ],
             "onDemandFunctions": [function.to_dict() for function in self.on_demand_functions],
             "statistics": self.statistics,
+            "trainingSnapshots": [
+                {"database": database, "table": table, "snapshot": snapshot}
+                for (database, table), snapshot in self.training_snapshots.items()
+            ],
         }
 
     @classmethod
@@ -257,9 +288,10 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         """The view of a document of `to_dict`.
 
         This executes the code the document holds for the transformation
-        functions of the view: their import statements and definitions. A
-        document is to be trusted like code, and one from a source that is
-        not trusted must not be loaded.
+        functions of the view: their import statements, with what the imported
+        modules do when they load, and their definitions. A document is to be
+        trusted like code, and one from a source that is not trusted must not
+        be loaded.
         """
         if value.get("formatVersion") not in READABLE_VERSIONS:
             raise errors.FeatureViewError(
@@ -282,6 +314,10 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
             connection=connection,
         )
         view.statistics = value.get("statistics")
+        view._training_snapshots = {
+            (each["database"], each["table"]): each["snapshot"]
+            for each in value.get("trainingSnapshots", ())
+        }
         return view
 
     def save(self, path: str | os.PathLike[str]) -> None:
@@ -292,7 +328,7 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         beside it and then renamed, so that a reader finds the old file or the
         whole new one. Raises, before anything is written, TypeError for a
         filter value or a statistic that has no JSON form and
-        `hops.transformation.TransformationError` for a transformation function that
+        `hops.errors.TransformationError` for a transformation function that
         cannot be saved."""
         text = json.dumps(self.to_dict(), indent=2) + "\n"
         path = os.fspath(path)

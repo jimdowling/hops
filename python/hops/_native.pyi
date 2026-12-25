@@ -13,8 +13,8 @@ from typing import Any, TypeAlias
 
 import pyarrow
 
-# name, kind name of hops.schema, bits, unsigned, precision, scale
-ColumnSpec: TypeAlias = tuple[str, str, int, bool, int, int]
+# name, kind name of hops.schema, bits, unsigned, precision, scale, character set or ""
+ColumnSpec: TypeAlias = tuple[str, str, int, bool, int, int, str]
 
 class Table:
     """A table's name, columns and primary key: what converting its rows needs."""
@@ -41,10 +41,13 @@ class Client:
         batch_rows: int,
         batch_bytes: int = 524288,
         max_idle: int = 8,
+        max_request_bytes: int = 1048576,
     ) -> None:
         """`base_url` ends with the API version, as `https://host:4406/0.1.0`. Without `user`
-        no login is sent. `ca_pem` replaces the built-in Mozilla root certificates. A batch
-        request holds at most `batch_rows` rows and about `batch_bytes` bytes."""
+        no login is sent; with one, the address is `https` or on this machine. `ca_pem`
+        replaces the built-in Mozilla root certificates. A batch request holds at most
+        `batch_rows` rows and about `batch_bytes` bytes, and a row that alone makes a request
+        above `max_request_bytes`, the server's `MaxHttpReqSize`, raises ValueError."""
 
     def ping(self, timeout: float | None = None) -> None: ...
     def schema(self, database: str, table: str, timeout: float | None = None) -> str | None:

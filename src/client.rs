@@ -62,6 +62,8 @@ pub struct Options<'a> {
     pub batch_rows: usize,
     /// Size in bytes at which a batch request is closed. One row larger than this is sent alone.
     pub batch_bytes: usize,
+    /// Largest request in bytes that the server takes: a row that needs more is not sent.
+    pub request_bytes: usize,
     /// Most idle connections kept open.
     pub max_idle: usize,
     /// Asked every `INTERRUPT_CHECK` while a request waits for input; true stops the wait.
@@ -75,6 +77,7 @@ pub struct Client {
     pub(crate) timeout: Duration,
     pub(crate) batch_rows: usize,
     pub(crate) batch_bytes: usize,
+    pub(crate) request_bytes: usize,
 }
 
 impl Client {
@@ -92,6 +95,11 @@ impl Client {
         };
         if options.batch_rows == 0 {
             return Err("a batch holds at least one row".to_string());
+        }
+        if authorization.is_some() && !encrypted_or_local(base_url) {
+            return Err(format!(
+                "a login is sent only over TLS, or to this machine: {base_url} is neither"
+            ));
         }
         let mut tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
@@ -131,6 +139,7 @@ impl Client {
             timeout: options.timeout,
             batch_rows: options.batch_rows,
             batch_bytes: options.batch_bytes,
+            request_bytes: options.request_bytes,
         })
     }
 
@@ -183,6 +192,20 @@ impl Client {
         }
         request.config().timeout_global(Some(deadline)).build()
     }
+}
+
+/// Whether what is sent to `base_url` is encrypted, or does not leave this machine.
+fn encrypted_or_local(base_url: &str) -> bool {
+    let Ok(uri) = base_url.parse::<Uri>() else {
+        return false;
+    };
+    let host = uri.host().unwrap_or("");
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    uri.scheme_str() == Some("https")
+        || host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn failure(error: ureq::Error) -> Failure {
@@ -473,6 +496,7 @@ pub(crate) mod testing {
                 timeout,
                 batch_rows,
                 batch_bytes,
+                request_bytes: 1 << 20,
                 max_idle: 2,
                 interrupted,
             },
@@ -687,6 +711,7 @@ mod tests {
             timeout: WAIT,
             batch_rows: 1,
             batch_bytes: 1,
+            request_bytes: 1,
             max_idle: 1,
             interrupted: || false,
         };
@@ -746,6 +771,7 @@ mod tests {
             timeout: WAIT,
             batch_rows: 1,
             batch_bytes: 1,
+            request_bytes: 1,
             max_idle: 1,
             interrupted: || false,
         };
@@ -799,6 +825,33 @@ mod tests {
     }
 
     #[test]
+    fn a_login_goes_only_over_tls_or_to_this_machine() {
+        let options = |credentials| Options {
+            credentials,
+            ca_pem: None,
+            verify: true,
+            timeout: WAIT,
+            batch_rows: 1,
+            batch_bytes: 1,
+            request_bytes: 1,
+            max_idle: 1,
+            interrupted: || false,
+        };
+        let login = Some(("app", "secret"));
+        assert!(Client::new("http://db.example:4406/0.1.0", options(login)).is_err());
+        assert!(Client::new("http://10.0.0.7:4406/0.1.0", options(login)).is_err());
+        assert!(Client::new("http://db.example:4406/0.1.0", options(None)).is_ok());
+        for address in [
+            "https://db.example:4406/0.1.0",
+            "http://localhost:4406/0.1.0",
+            "http://127.0.0.1:4406/0.1.0",
+            "http://[::1]:4406/0.1.0",
+        ] {
+            assert!(Client::new(address, options(login)).is_ok(), "{address}");
+        }
+    }
+
+    #[test]
     fn a_ca_file_without_a_certificate_is_refused() {
         let options = Options {
             credentials: None,
@@ -807,6 +860,7 @@ mod tests {
             timeout: WAIT,
             batch_rows: 1,
             batch_bytes: 1,
+            request_bytes: 1,
             max_idle: 1,
             interrupted: || false,
         };

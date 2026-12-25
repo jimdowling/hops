@@ -50,9 +50,18 @@ pub enum Kind {
     Decimal {
         precision: u8,
         scale: u8,
+        unsigned: bool,
     },
-    /// CHAR, VARCHAR and TEXT.
+    /// CHAR, VARCHAR and TEXT in a character set that stores a text as its UTF-8 bytes, or in
+    /// one that is not known.
     Text,
+    /// The same in another character set. The server stores the UTF-8 bytes it is sent as if
+    /// they were in the column's character set, so only text whose bytes are the same in both
+    /// can be written: ASCII when the set is `ascii_based`, none otherwise. Reads convert.
+    ForeignText {
+        charset: String,
+        ascii_based: bool,
+    },
     /// BINARY, VARBINARY and BLOB, as base64.
     Bytes,
     /// BIT: read as the bytes of the value, as base64; the server has no write for it.
@@ -78,6 +87,7 @@ impl Kind {
         unsigned: bool,
         precision: u8,
         scale: u8,
+        charset: &str,
     ) -> Result<Kind, String> {
         Ok(match kind {
             "integer" if matches!(bits, 8 | 16 | 24 | 32 | 64) => Kind::Integer { bits, unsigned },
@@ -88,10 +98,23 @@ impl Kind {
             "float" => Kind::Float,
             "double" => Kind::Double,
             // 76 digits is the most an Arrow decimal holds; MySQL stops at 65.
-            "decimal" if (1..=76).contains(&precision) && scale <= precision => {
-                Kind::Decimal { precision, scale }
-            }
-            "string" | "text" => Kind::Text,
+            "decimal" if (1..=76).contains(&precision) && scale <= precision => Kind::Decimal {
+                precision,
+                scale,
+                unsigned,
+            },
+            "string" | "text" => match charset {
+                "" | "utf8mb4" | "utf8mb3" | "utf8" => Kind::Text,
+                // The sets MySQL has whose characters are two or four bytes each.
+                "ucs2" | "utf16" | "utf16le" | "utf32" => Kind::ForeignText {
+                    charset: charset.to_string(),
+                    ascii_based: false,
+                },
+                _ => Kind::ForeignText {
+                    charset: charset.to_string(),
+                    ascii_based: true,
+                },
+            },
             "binary" | "blob" => Kind::Bytes,
             "bit" => Kind::Bit,
             "date" => Kind::Date,
@@ -124,11 +147,13 @@ impl Kind {
             },
             Kind::Float => DataType::Float32,
             Kind::Double => DataType::Float64,
-            Kind::Decimal { precision, scale } if precision <= 38 => {
-                DataType::Decimal128(precision, scale as i8)
-            }
-            Kind::Decimal { precision, scale } => DataType::Decimal256(precision, scale as i8),
-            Kind::Text | Kind::Time | Kind::Other => DataType::Utf8,
+            Kind::Decimal {
+                precision, scale, ..
+            } if precision <= 38 => DataType::Decimal128(precision, scale as i8),
+            Kind::Decimal {
+                precision, scale, ..
+            } => DataType::Decimal256(precision, scale as i8),
+            Kind::Text | Kind::ForeignText { .. } | Kind::Time | Kind::Other => DataType::Utf8,
             Kind::Bytes | Kind::Bit => DataType::Binary,
             Kind::Date => DataType::Date32,
             Kind::Datetime => DataType::Timestamp(TimeUnit::Microsecond, None),
@@ -147,8 +172,10 @@ impl Kind {
             }
             Kind::Float => "a float".to_string(),
             Kind::Double => "a double".to_string(),
-            Kind::Decimal { precision, scale } => format!("a decimal({precision},{scale})"),
-            Kind::Text => "a string".to_string(),
+            Kind::Decimal {
+                precision, scale, ..
+            } => format!("a decimal({precision},{scale})"),
+            Kind::Text | Kind::ForeignText { .. } => "a string".to_string(),
             Kind::Bytes => "a binary".to_string(),
             Kind::Bit => "a bit value".to_string(),
             Kind::Date => "a date".to_string(),
@@ -201,8 +228,24 @@ enum Values {
     },
     Float(Float32Array),
     Double(Float64Array),
-    /// Sent as a JSON string as it is: strings, decimals, and dates and times given as text.
+    /// Numbers as text, to be written with exactly the digits the column has.
+    Decimal {
+        values: LargeStringArray,
+        precision: u8,
+        scale: u8,
+        unsigned: bool,
+    },
+    /// Sent as a JSON string as it is.
     Text(LargeStringArray),
+    /// Text for a column in `charset`, which stores only ASCII as it is sent.
+    Ascii {
+        values: LargeStringArray,
+        charset: String,
+    },
+    /// Dates given as text.
+    DateText(LargeStringArray),
+    /// Dates and times given as text, with or without an offset from UTC.
+    MicrosText(LargeStringArray),
     Bytes(LargeBinaryArray),
     Date(Date32Array),
     /// Microseconds since 1970-01-01 00:00:00.
@@ -238,10 +281,8 @@ impl Encoder {
             cast_with_options(array, to, &strict)
                 .map_err(|error| format!("column '{}': {error}", column.name))
         };
-        let text = || -> Result<Values, String> {
-            Ok(Values::Text(
-                cast(&DataType::LargeUtf8)?.as_string().clone(),
-            ))
+        let text = || -> Result<LargeStringArray, String> {
+            Ok(cast(&DataType::LargeUtf8)?.as_string().clone())
         };
         let integer = |bits: u8, unsigned: bool| -> Result<Values, String> {
             let (min, max) = Kind::range(bits, unsigned);
@@ -267,8 +308,33 @@ impl Encoder {
             Kind::Double if from.is_numeric() => {
                 Values::Double(cast(&DataType::Float64)?.as_primitive().clone())
             }
-            Kind::Decimal { .. } if from.is_numeric() || is_text(from) => text()?,
-            Kind::Text if is_text(from) => text()?,
+            Kind::Decimal {
+                precision,
+                scale,
+                unsigned,
+            } if from.is_numeric() || is_text(from) => Values::Decimal {
+                values: text()?,
+                precision: *precision,
+                scale: *scale,
+                unsigned: *unsigned,
+            },
+            Kind::Text if is_text(from) => Values::Text(text()?),
+            Kind::ForeignText {
+                charset,
+                ascii_based,
+            } if is_text(from) => {
+                if !ascii_based {
+                    return Err(format!(
+                        "column '{}' is in the character set {charset}, which the REST server \
+                         cannot write: it stores the UTF-8 bytes it is sent as they are",
+                        column.name
+                    ));
+                }
+                Values::Ascii {
+                    values: text()?,
+                    charset: charset.clone(),
+                }
+            }
             Kind::Bytes if is_binary(from) => {
                 Values::Bytes(cast(&DataType::LargeBinary)?.as_binary().clone())
             }
@@ -289,7 +355,7 @@ impl Encoder {
                     let counts = cast(&DataType::Int64)?;
                     Values::Micros(micros(counts.as_primitive(), *unit, &column.name)?)
                 }
-                _ if is_text(from) => text()?,
+                _ if is_text(from) => Values::MicrosText(text()?),
                 _ => return Err(refused()),
             },
             Kind::Time if matches!(from, DataType::Time32(_) | DataType::Time64(_)) => {
@@ -298,7 +364,8 @@ impl Encoder {
                     .map_err(|error| format!("column '{}': {error}", column.name))?;
                 Values::TimeOfDay(micros.as_primitive().clone())
             }
-            Kind::Date | Kind::Time if is_text(from) => text()?,
+            Kind::Date if is_text(from) => Values::DateText(text()?),
+            Kind::Time if is_text(from) => Values::Text(text()?),
             Kind::Bit | Kind::Other => {
                 return Err(format!(
                     "column '{}' is {}, which the REST server cannot write",
@@ -319,7 +386,10 @@ impl Encoder {
             Values::Whole { values, .. } => values.is_null(row),
             Values::Float(values) => values.is_null(row),
             Values::Double(values) => values.is_null(row),
-            Values::Text(values) => values.is_null(row),
+            Values::Decimal { values, .. } | Values::Ascii { values, .. } => values.is_null(row),
+            Values::Text(values) | Values::DateText(values) | Values::MicrosText(values) => {
+                values.is_null(row)
+            }
             Values::Bytes(values) => values.is_null(row),
             Values::Date(values) => values.is_null(row),
             Values::Micros(values) | Values::TimeOfDay(values) => values.is_null(row),
@@ -344,7 +414,10 @@ impl Encoder {
             }
             Values::Whole { values, min, max } => {
                 let value = values.value(row);
-                if value.fract() != 0.0 || value < *min as f64 || value > *max as f64 {
+                // The first number above the range is a float exactly, which the largest of a
+                // 64-bit range is not: as a float it is that first number above.
+                let above = (u128::from(*max) + 1) as f64;
+                if value.fract() != 0.0 || value < *min as f64 || value >= above {
                     return Err(format!("{value} is not a whole number from {min} to {max}"));
                 }
                 if value < 0.0 {
@@ -367,7 +440,43 @@ impl Encoder {
                 }
                 let _ = write!(out, "{value:?}");
             }
+            Values::Decimal {
+                values,
+                precision,
+                scale,
+                unsigned,
+            } => {
+                let digits = decimal_text(values.value(row), *precision, *scale, *unsigned)?;
+                json_string(&digits, out);
+            }
             Values::Text(values) => json_string(values.value(row), out),
+            Values::Ascii { values, charset } => {
+                let text = values.value(row);
+                if !text.is_ascii() {
+                    return Err(format!(
+                        "{text:?} is not ASCII, and the REST server would store its UTF-8 \
+                         bytes as text in {charset}"
+                    ));
+                }
+                json_string(text, out);
+            }
+            Values::DateText(values) => {
+                let text = values.value(row);
+                if parse_date(text).is_none() {
+                    return Err(format!("{text:?} is not a date as YYYY-MM-DD"));
+                }
+                json_string(text, out);
+            }
+            Values::MicrosText(values) => {
+                let text = values.value(row);
+                let micros = parse_given_time(text).ok_or_else(|| {
+                    format!(
+                        "{text:?} is not a date and time as YYYY-MM-DD HH:MM:SS[.ffffff] with \
+                         an optional offset from UTC"
+                    )
+                })?;
+                write_time(micros, out)?;
+            }
             Values::Bytes(values) => {
                 out.push(b'"');
                 let encoded = base64::engine::general_purpose::STANDARD.encode(values.value(row));
@@ -385,22 +494,7 @@ impl Encoder {
                     date.day()
                 );
             }
-            Values::Micros(values) => {
-                let micros = values.value(row);
-                let time = time_of(micros)
-                    .ok_or_else(|| format!("{micros} microseconds from 1970 is no time"))?;
-                let _ = write!(
-                    out,
-                    "\"{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}\"",
-                    time.year(),
-                    time.month(),
-                    time.day(),
-                    time.hour(),
-                    time.minute(),
-                    time.second(),
-                    time.nanosecond() / 1000
-                );
-            }
+            Values::Micros(values) => write_time(values.value(row), out)?,
             Values::TimeOfDay(values) => {
                 let micros = values.value(row);
                 let seconds = micros / 1_000_000;
@@ -417,6 +511,99 @@ impl Encoder {
         }
         Ok(())
     }
+}
+
+/// Appends the time `micros` microseconds after 1970-01-01 00:00:00 as the server reads one.
+fn write_time(micros: i64, out: &mut Vec<u8>) -> Result<(), String> {
+    let time =
+        time_of(micros).ok_or_else(|| format!("{micros} microseconds from 1970 is no time"))?;
+    let _ = write!(
+        out,
+        "\"{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}\"",
+        time.year(),
+        time.month(),
+        time.day(),
+        time.hour(),
+        time.minute(),
+        time.second(),
+        time.nanosecond() / 1000
+    );
+    Ok(())
+}
+
+/// A number given as text, as the digits of a DECIMAL column of `precision` and `scale`:
+/// the whole part, and after a point exactly `scale` decimals.
+///
+/// The server's own reading of a decimal is not to be relied on for anything else: it takes
+/// what follows a number in the text for nothing, and a text with more decimals than the
+/// column has is refused or stored as another value, depending on the count.
+fn decimal_text(text: &str, precision: u8, scale: u8, unsigned: bool) -> Result<String, String> {
+    let malformed = || format!("{text:?} is not a decimal number");
+    let trimmed = text.trim();
+    let (negative, magnitude) = match trimmed.as_bytes().first() {
+        Some(b'-') => (true, &trimmed[1..]),
+        Some(b'+') => (false, &trimmed[1..]),
+        _ => (false, trimmed),
+    };
+    let (mantissa, exponent) = match magnitude.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse().map_err(|_| malformed())?),
+        None => (magnitude, 0i32),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let numeric = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    if whole.len() + fraction.len() == 0 || !numeric(whole) || !numeric(fraction) {
+        return Err(malformed());
+    }
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    // The value is 0.`significant` times ten to the power of `point`.
+    let point =
+        whole.len() as i64 + i64::from(exponent) - (digits.len() - significant.len()) as i64;
+    let significant = significant.trim_end_matches('0');
+    let (scale, room) = (usize::from(scale), i64::from(precision - scale));
+    let mut out = String::new();
+    if significant.is_empty() {
+        out.push('0');
+    } else {
+        if point > room {
+            return Err(format!(
+                "{text:?} has more than the {room} digits before the point that the column \
+                 has room for"
+            ));
+        }
+        if significant.len() as i64 - point > scale as i64 {
+            return Err(format!(
+                "{text:?} has more than the {scale} decimals of the column"
+            ));
+        }
+        if negative && unsigned {
+            return Err(format!("{text:?} is negative, and the column is unsigned"));
+        }
+        if negative {
+            out.push('-');
+        }
+        let before = point.max(0) as usize;
+        match before {
+            0 => out.push('0'),
+            _ => {
+                out.push_str(&significant[..before.min(significant.len())]);
+                out.extend(std::iter::repeat_n(
+                    '0',
+                    before.saturating_sub(significant.len()),
+                ));
+            }
+        }
+    }
+    if scale > 0 {
+        out.push('.');
+        let written = out.len();
+        if !significant.is_empty() {
+            out.extend(std::iter::repeat_n('0', (-point).max(0) as usize));
+            out.push_str(significant.get(point.max(0) as usize..).unwrap_or(""));
+        }
+        out.extend(std::iter::repeat_n('0', scale - (out.len() - written)));
+    }
+    Ok(out)
 }
 
 fn is_text(data_type: &DataType) -> bool {
@@ -558,10 +745,12 @@ pub fn decode(kind: Option<&Kind>, value: Value) -> Result<Cell, String> {
         (Kind::Datetime, Value::String(text)) => parse_datetime(text).map(Cell::Datetime),
         (Kind::Timestamp, Value::String(text)) => parse_datetime(text).map(Cell::Timestamp),
         (Kind::Other, Value::Number(number)) => Some(Cell::Text(number.as_str().to_string())),
-        (Kind::Text | Kind::Time | Kind::Other, Value::String(_)) => match value {
-            Value::String(text) => return Ok(Cell::Text(text)),
-            _ => None,
-        },
+        (Kind::Text | Kind::ForeignText { .. } | Kind::Time | Kind::Other, Value::String(_)) => {
+            match value {
+                Value::String(text) => return Ok(Cell::Text(text)),
+                _ => None,
+            }
+        }
         _ => None,
     };
     cell.ok_or_else(|| format!("{value} is not {}", kind.name()))
@@ -632,6 +821,65 @@ fn parse_datetime(text: &str) -> Option<i64> {
     let day = i64::from(parse_date(&text[..10])?);
     let seconds = i64::from(hour * 3600 + minute * 60 + second);
     Some(day * MICROS_PER_DAY + seconds * 1_000_000 + i64::from(micros))
+}
+
+/// A date and time as a caller may write it, as microseconds since 1970 in UTC: `YYYY-MM-DD`,
+/// then optionally a space or `T` and `HH:MM[:SS[.fraction]]`, then optionally `Z` or an
+/// offset from UTC as `+HH`, `+HHMM` or `+HH:MM`. Without an offset the time is taken as it
+/// stands. Digits of the fraction below a microsecond are dropped, as the server drops the
+/// digits a column does not keep.
+fn parse_given_time(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let day = i64::from(parse_date(text.get(..10)?)?) * MICROS_PER_DAY;
+    let Some(rest) = text[10..].strip_prefix([' ', 'T']) else {
+        return text[10..].is_empty().then_some(day);
+    };
+    let (clock, offset) = match rest.strip_suffix('Z') {
+        Some(clock) => (clock, 0),
+        // The clock itself holds neither sign.
+        None => match rest.rfind(['+', '-']) {
+            Some(at) => {
+                let (hours, minutes) = match &rest.as_bytes()[at + 1..] {
+                    [h1, h2] => (digits(&[*h1, *h2])?, 0),
+                    [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => {
+                        (digits(&[*h1, *h2])?, digits(&[*m1, *m2])?)
+                    }
+                    _ => return None,
+                };
+                // No place on earth is further from UTC than fourteen hours.
+                if hours > 14 || minutes > 59 {
+                    return None;
+                }
+                let seconds = i64::from(hours * 3600 + minutes * 60);
+                let east = rest.as_bytes()[at] == b'+';
+                (&rest[..at], if east { seconds } else { -seconds })
+            }
+            None => (rest, 0),
+        },
+    };
+    let clock = clock.as_bytes();
+    if clock.len() < 5 || clock[2] != b':' {
+        return None;
+    }
+    let (hour, minute) = (digits(&clock[0..2])?, digits(&clock[3..5])?);
+    let (second, micros) = match &clock[5..] {
+        [] => (0, 0),
+        [b':', s1, s2] => (digits(&[*s1, *s2])?, 0),
+        [b':', s1, s2, b'.', fraction @ ..] if !fraction.is_empty() => {
+            if !fraction.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let kept = &fraction[..fraction.len().min(6)];
+            let micros = digits(kept)? * 10u32.pow(6 - kept.len() as u32);
+            (digits(&[*s1, *s2])?, micros)
+        }
+        _ => return None,
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let seconds = i64::from(hour * 3600 + minute * 60 + second) - offset;
+    Some(day + seconds * 1_000_000 + i64::from(micros))
 }
 
 fn digits(bytes: &[u8]) -> Option<u32> {
@@ -1010,9 +1258,10 @@ mod tests {
         let kind = Kind::Decimal {
             precision: 10,
             scale: 2,
+            unsigned: false,
         };
         let exact: ArrayRef = Arc::new(
-            Decimal128Array::from(vec![1250, -5, 123456789012])
+            Decimal128Array::from(vec![1250, -5, 1234567812])
                 .with_precision_and_scale(12, 2)
                 .unwrap(),
         );
@@ -1021,15 +1270,192 @@ mod tests {
             [
                 Some("\"12.50\"".to_string()),
                 Some("\"-0.05\"".to_string()),
-                Some("\"1234567890.12\"".to_string())
+                Some("\"12345678.12\"".to_string())
             ]
         );
+        let too_wide: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![123456789012])
+                .with_precision_and_scale(12, 2)
+                .unwrap(),
+        );
+        assert!(refused(kind.clone(), too_wide).contains("before the point"));
         let text: ArrayRef = Arc::new(StringArray::from(vec!["99999999.99"]));
         assert_eq!(one(kind.clone(), text), "\"99999999.99\"");
         let whole: ArrayRef = Arc::new(Int64Array::from(vec![12]));
-        assert_eq!(one(kind.clone(), whole), "\"12\"");
+        assert_eq!(one(kind.clone(), whole), "\"12.00\"");
         let float: ArrayRef = Arc::new(Float64Array::from(vec![12.5]));
-        assert_eq!(one(kind, float), "\"12.5\"");
+        assert_eq!(one(kind.clone(), float), "\"12.50\"");
+        let tiny: ArrayRef = Arc::new(Float64Array::from(vec![1e-7]));
+        assert!(refused(kind.clone(), tiny).contains("decimals"));
+        // More digits than the column, with nothing but zeros in the places it lacks.
+        let wider: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![125000])
+                .with_precision_and_scale(12, 4)
+                .unwrap(),
+        );
+        assert_eq!(one(kind, wider), "\"12.50\"");
+    }
+
+    #[test]
+    fn a_decimal_given_as_text_gets_the_digits_of_its_column() {
+        let digits = |text: &str| decimal_text(text, 10, 2, false);
+        for (text, sent) in [
+            ("12.5", "12.50"),
+            ("12.5000", "12.50"),
+            ("1.25e1", "12.50"),
+            ("125E-1", "12.50"),
+            (" +12.5 ", "12.50"),
+            (".5", "0.50"),
+            ("12.", "12.00"),
+            ("-0.05", "-0.05"),
+            ("-0.000", "0.00"),
+            ("0012.5", "12.50"),
+            ("1200", "1200.00"),
+            ("99999999.99", "99999999.99"),
+            ("0", "0.00"),
+        ] {
+            assert_eq!(digits(text).as_deref(), Ok(sent), "{text}");
+        }
+        for text in ["12.505", "1.005", "0.30000000000000004", "1e-7"] {
+            assert!(digits(text).unwrap_err().contains("decimals"), "{text}");
+        }
+        for text in ["123456789.1", "1e9", "100000000"] {
+            assert!(
+                digits(text).unwrap_err().contains("before the point"),
+                "{text}"
+            );
+        }
+        for text in [
+            "12.50xyz", "", "-", ".", "1e", "1e1.5", "1,5", "NaN", "0x10", "1 2",
+        ] {
+            assert!(
+                digits(text).unwrap_err().contains("not a decimal"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            decimal_text("12.4", 5, 0, false).unwrap_err(),
+            "\"12.4\" has more than the 0 decimals of the column"
+        );
+        assert_eq!(decimal_text("-12", 5, 0, false).as_deref(), Ok("-12"));
+        assert!(
+            decimal_text("-0.01", 6, 2, true)
+                .unwrap_err()
+                .contains("is negative")
+        );
+        assert_eq!(decimal_text("-0", 6, 2, true).as_deref(), Ok("0.00"));
+        assert_eq!(decimal_text("1e-30", 65, 30, false).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn a_float_for_an_integer_column_is_held_to_the_columns_range() {
+        let largest = 18_446_744_073_709_551_616.0; // 2 to the power of 64
+        for (bits, unsigned, value) in [
+            (64, true, largest),
+            (64, false, largest / 2.0),
+            (64, false, -largest),
+            (32, true, 4_294_967_296.0),
+            (8, false, 128.0),
+            (8, true, -1.0),
+        ] {
+            let values: ArrayRef = Arc::new(Float64Array::from(vec![value]));
+            let error = refused(integer_kind(bits, unsigned), values);
+            assert!(
+                error.contains("not a whole number"),
+                "{bits} {unsigned} {value}: {error}"
+            );
+        }
+        let edges: ArrayRef = Arc::new(Float64Array::from(vec![largest / 2.0]));
+        assert_eq!(one(integer_kind(64, true), edges), "9223372036854775808");
+        let least: ArrayRef = Arc::new(Float64Array::from(vec![-largest / 2.0]));
+        assert_eq!(one(integer_kind(64, false), least), "-9223372036854775808");
+        let small: ArrayRef = Arc::new(Float64Array::from(vec![127.0]));
+        assert_eq!(one(integer_kind(8, false), small), "127");
+    }
+
+    #[test]
+    fn text_goes_to_a_column_of_another_character_set_only_as_ascii() {
+        let latin = Kind::new("string", 0, false, 0, 0, "latin1").unwrap();
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["plain", "sn\u{f6}"]));
+        let encoder = Encoder::new(&column(latin.clone()), &values).unwrap();
+        let mut out = Vec::new();
+        encoder.write(0, &mut out).unwrap();
+        assert_eq!(out, b"\"plain\"");
+        let error = encoder.write(1, &mut out).unwrap_err();
+        assert!(
+            error.contains("is not ASCII") && error.contains("latin1"),
+            "{error}"
+        );
+        let wide = Kind::new("string", 0, false, 0, 0, "utf16").unwrap();
+        assert!(refused(wide, values.clone()).contains("character set utf16"));
+        for charset in ["", "utf8mb4", "utf8mb3", "utf8"] {
+            assert_eq!(
+                Kind::new("text", 0, false, 0, 0, charset).unwrap(),
+                Kind::Text
+            );
+        }
+        // Reading converts on the server, so every character set reads as text.
+        assert_eq!(
+            cell(latin, json!("sn\u{f6}")),
+            Cell::Text("sn\u{f6}".to_string())
+        );
+    }
+
+    #[test]
+    fn a_time_given_as_text_is_written_as_the_utc_time_it_names() {
+        let sent = |text: &str| {
+            let values: ArrayRef = Arc::new(StringArray::from(vec![text]));
+            let encoder = Encoder::new(&column(Kind::Timestamp), &values).unwrap();
+            let mut out = Vec::new();
+            encoder
+                .write(0, &mut out)
+                .map(|_| String::from_utf8(out).unwrap())
+        };
+        for (text, written) in [
+            ("2026-01-02 12:00:00", "2026-01-02 12:00:00.000000"),
+            ("2026-01-02 12:00:00+02:00", "2026-01-02 10:00:00.000000"),
+            ("2026-01-02T12:00:00Z", "2026-01-02 12:00:00.000000"),
+            ("2026-01-02 12:00:00.5-0130", "2026-01-02 13:30:00.500000"),
+            ("2026-01-02 00:30+01", "2026-01-01 23:30:00.000000"),
+            ("2026-01-02 12:00", "2026-01-02 12:00:00.000000"),
+            ("2026-01-02", "2026-01-02 00:00:00.000000"),
+            (
+                " 2026-01-02 12:00:00.1234567891234 ",
+                "2026-01-02 12:00:00.123456",
+            ),
+        ] {
+            assert_eq!(sent(text), Ok(format!("\"{written}\"")), "{text}");
+        }
+        for text in [
+            "yesterday",
+            "2026-13-01 00:00:00",
+            "2026-01-02 25:00:00",
+            "2026-01-02 12:60:00",
+            "20260102120000",
+            "2026-01-02 12:00:00+25:00",
+            "2026-01-02 12:00:00+0a",
+            "2026-01-02 12:00:00 UTC",
+            "2026-01-02 12:00:00.",
+            "2026-01-02 12:00:00.5x",
+            "2026-01-02X12:00:00",
+            "2026-01-02 1:00",
+        ] {
+            assert!(
+                sent(text).unwrap_err().contains("is not a date and time"),
+                "{text}"
+            );
+        }
+        let day: ArrayRef = Arc::new(StringArray::from(vec!["2026-01-02", "2026-1-2"]));
+        let encoder = Encoder::new(&column(Kind::Date), &day).unwrap();
+        let mut out = Vec::new();
+        encoder.write(0, &mut out).unwrap();
+        assert_eq!(out, b"\"2026-01-02\"");
+        assert!(
+            encoder
+                .write(1, &mut out)
+                .unwrap_err()
+                .contains("is not a date as")
+        );
     }
 
     #[test]
@@ -1134,7 +1560,7 @@ mod tests {
         let day: ArrayRef = Arc::new(Date32Array::from(vec![1]));
         assert_eq!(one(Kind::Datetime, day), "\"1970-01-02 00:00:00.000000\"");
         let text: ArrayRef = Arc::new(StringArray::from(vec!["2026-01-02 03:04:05"]));
-        assert_eq!(one(Kind::Datetime, text), "\"2026-01-02 03:04:05\"");
+        assert_eq!(one(Kind::Datetime, text), "\"2026-01-02 03:04:05.000000\"");
         let time: ArrayRef = Arc::new(Time64MicrosecondArray::from(vec![3_723_000_004]));
         assert_eq!(one(Kind::Time, time), "\"01:02:03.000004\"");
         let far: ArrayRef = Arc::new(TimestampSecondArray::from(vec![i64::MAX]));
@@ -1216,6 +1642,7 @@ mod tests {
         let kind = Kind::Decimal {
             precision: 10,
             scale: 2,
+            unsigned: false,
         };
         assert_eq!(
             cell(kind.clone(), parsed("12.50")),
@@ -1347,6 +1774,7 @@ mod tests {
                 Kind::Decimal {
                     precision: 10,
                     scale: 2,
+                    unsigned: false,
                 },
             ),
             ("ratio", Kind::Float),
@@ -1458,21 +1886,23 @@ mod tests {
     #[test]
     fn kinds_come_from_schema_types() {
         assert_eq!(
-            Kind::new("integer", 24, true, 0, 0).unwrap(),
+            Kind::new("integer", 24, true, 0, 0, "").unwrap(),
             integer_kind(24, true)
         );
         assert_eq!(
-            Kind::new("year", 0, false, 0, 0).unwrap(),
+            Kind::new("year", 0, false, 0, 0, "").unwrap(),
             integer_kind(16, true)
         );
         assert_eq!(
-            Kind::new("decimal", 0, false, 65, 30).unwrap().arrow_type(),
+            Kind::new("decimal", 0, false, 65, 30, "")
+                .unwrap()
+                .arrow_type(),
             DataType::Decimal256(65, 30)
         );
-        assert_eq!(Kind::new("blob", 0, false, 0, 0).unwrap(), Kind::Bytes);
-        assert_eq!(Kind::new("text", 0, false, 0, 0).unwrap(), Kind::Text);
-        assert!(Kind::new("integer", 12, false, 0, 0).is_err());
-        assert!(Kind::new("decimal", 0, false, 0, 0).is_err());
-        assert!(Kind::new("geometry", 0, false, 0, 0).is_err());
+        assert_eq!(Kind::new("blob", 0, false, 0, 0, "").unwrap(), Kind::Bytes);
+        assert_eq!(Kind::new("text", 0, false, 0, 0, "").unwrap(), Kind::Text);
+        assert!(Kind::new("integer", 12, false, 0, 0, "").is_err());
+        assert!(Kind::new("decimal", 0, false, 0, 0, "").is_err());
+        assert!(Kind::new("geometry", 0, false, 0, 0, "").is_err());
     }
 }

@@ -586,6 +586,14 @@ class TestRefusals:
         Transformations(XWY, on_demand_functions=[inc("x")], transformation_functions=[inc("inc")])
         Transformations(XWY, transformation_functions=[inc("x").alias("x")])
 
+    def test_a_function_is_not_the_source_of_its_own_input(self):
+        with pytest.raises(TransformationError, match="'missing', which the transformation"):
+            Transformations(XWY, transformation_functions=[inc("missing").alias("missing")])
+        # An on-demand function takes it from the request, and says so.
+        functions = Transformations(XWY, on_demand_functions=[inc("v").alias("v")])
+        assert functions.request_parameters == ("v",)
+        assert functions.apply_rows([{"x": 1}], request_parameters={"v": 4}) == [{"x": 1, "v": 5}]
+
     def test_a_circle(self):
         with pytest.raises(TransformationError, match="in a circle"):
             Transformations(
@@ -1672,3 +1680,50 @@ class TestStoredTypes:
         assert CALLS == [pa.timestamp("us")] * 2
         assert table.column(1).to_pylist() == [datetime(2026, 1, 1, 1), None]
         assert [row["an_hour_later_seen_"] for row in rows] == table.column(1).to_pylist()
+
+
+class TestPandasInputs:
+    """A pandas function computes with the same numbers for one vector and
+    for a table."""
+
+    def test_an_integer_beside_a_missing_value_stays_exact(self):
+        @udf(int, mode="pandas")
+        def parity(x):
+            return x % 2
+
+        functions = Transformations({"x": "bigint"}, transformation_functions=[parity])
+        values = [9_007_199_254_740_993, None]
+
+        rows = functions.apply_rows([{"x": value} for value in values])
+        table = functions.apply_table(pa.table({"x": pa.array(values, pa.int64())}))
+
+        assert [row["parity_x_"] for row in rows] == [1, None]
+        assert table.column("parity_x_").to_pylist() == [1, None]
+
+    def test_a_boolean_beside_a_missing_value(self):
+        @udf(bool, mode="pandas")
+        def negated(active):
+            return ~active
+
+        functions = Transformations({"active": "boolean"}, transformation_functions=[negated])
+        values = [True, None, False]
+
+        rows = functions.apply_rows([{"active": value} for value in values])
+        table = functions.apply_table(pa.table({"active": pa.array(values, pa.bool_())}))
+
+        assert [row["negated_active_"] for row in rows] == [False, None, True]
+        assert table.column("negated_active_").to_pylist() == [False, None, True]
+
+    def test_a_series_is_nullable_only_where_a_value_is_missing(self):
+        @udf(int, mode="pandas")
+        def same(count):
+            CALLS.append(str(count.dtype))
+            return count
+
+        functions = Transformations({"count": "int"}, transformation_functions=[same])
+
+        functions.apply_table(pa.table({"count": pa.array([1, None], pa.int32())}))
+        functions.apply_table(pa.table({"count": pa.array([1, 2], pa.int32())}))
+        functions.apply_rows([{"count": 1}, {"count": None}])
+
+        assert CALLS == ["Int32", "int32", "int32", "Int32"]

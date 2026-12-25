@@ -170,7 +170,8 @@ class FeatureViewOnline:
         raises `hops.transformation.TransformationError`.
 
         `return_type` is `"list"` for the values, `"numpy"` for an array of
-        them (of numbers when every value is one, of objects otherwise), and
+        them (of numbers when NumPy holds every value exactly as one, of
+        objects otherwise), and
         `"pandas"` or `"polars"` for a DataFrame of one row. A collected
         feature is a list of dicts, one per row, newest first unless the
         collect is ascending. An aggregate of an entity without rows in its
@@ -182,9 +183,11 @@ class FeatureViewOnline:
         column is the value of the entry's key whether or not the row exists,
         and a table that gives only key columns is not read.
 
-        `timeout`, in seconds, bounds the whole read: each request gets the
+        `timeout`, in seconds, bounds the requests of the read: each gets the
         time that is left, and `hops.UnavailableError` is raised when the read
-        runs out of it. Without it each request has the connection's timeout.
+        runs out of it. The transformation functions and the conversion to the
+        return type come after the last answer and are not bounded. Without it
+        each request has the connection's timeout.
         """
         _check(return_type, VECTOR_TYPES)
         plan = self._vector_plan()
@@ -362,7 +365,7 @@ def _vectors(
         return values if batch else values[0]
     import numpy
 
-    if values and all(isinstance(value, (int, float)) for row in values for value in row):
+    if _numbers(values):
         array = numpy.array(values)
     else:
         # Cell by cell: NumPy would turn numbers beside a string into strings,
@@ -373,3 +376,16 @@ def _vectors(
             for position, value in enumerate(row):
                 array[at, position] = value
     return array if batch else array[0]
+
+
+def _numbers(values: list[list[Any]]) -> bool:
+    """Whether NumPy holds every value as it is in one array of numbers:
+    integers of 64 bits, or floats with integers that a double holds exactly.
+    It makes doubles of integers beyond 64 bits and of integers beside a float."""
+    cells = [value for row in values for value in row]
+    if not cells or not all(isinstance(value, (int, float)) for value in cells):
+        return False
+    whole = [value for value in cells if isinstance(value, int)]
+    if len(whole) == len(cells):
+        return all(-(2**63) <= value < 2**63 for value in whole)
+    return all(abs(value) <= 2**53 for value in whole)

@@ -654,6 +654,39 @@ class TestEventTimeBounds:
             'WHERE "fg0"."ms" >= 1767225600000'
         )
 
+    def test_a_bound_between_two_milliseconds_counts_from_the_next(self):
+        by_ms = table("shop", "by_ms", {"id": "bigint", "ms": "bigint"}, ["id"], event_time="ms")
+        query = by_ms.select(["id"])
+        between = datetime(1970, 1, 1, 0, 0, 0, 1500)
+
+        # The row at 1 ms is before a start of 1.5 ms, and before an end of 1.5 ms.
+        assert self.where(query, start_time=between) == 'WHERE "fg0"."ms" >= 2'
+        assert self.where(query, end_time=between) == 'WHERE "fg0"."ms" < 2'
+        assert self.where(query, start_time=1.5, end_time=1.5) == (
+            'WHERE "fg0"."ms" >= 2 AND "fg0"."ms" < 2'
+        )
+        assert self.where(query, start_time=datetime(1969, 12, 31, 23, 59, 59, 998500)) == (
+            'WHERE "fg0"."ms" >= -1'
+        )
+        assert self.where(query, start_time=2, end_time=datetime(1970, 1, 1, 0, 0, 0, 3000)) == (
+            'WHERE "fg0"."ms" >= 2 AND "fg0"."ms" < 3'
+        )
+
+    def test_a_fraction_of_a_millisecond_is_kept_for_a_timestamp(self):
+        assert self.where(self.events.select(["v"]), start_time=1767225600000.5) == (
+            'WHERE "fg0"."ts" >= TIMESTAMP \'2026-01-01 00:00:00.000500\''
+        )
+
+    def test_a_date_is_compared_with_the_day_of_the_bound(self):
+        # As the backend prints it: the day of the start is read, the day of the end is not.
+        by_day = table("shop", "by_day", {"id": "bigint", "day": "date"}, ["id"], event_time="day")
+
+        assert self.where(
+            by_day.select(["id"]),
+            start_time=datetime(2026, 1, 1, 13),
+            end_time=datetime(2026, 1, 2, 13),
+        ) == ('WHERE "fg0"."day" >= DATE \'2026-01-01\' AND "fg0"."day" < DATE \'2026-01-02\'')
+
     def test_a_root_without_event_time_cannot_be_bounded(self):
         with pytest.raises(QueryError, match="declares no event time"):
             duck(resolve(orders.select(["total"])), start_time=datetime(2026, 1, 1))

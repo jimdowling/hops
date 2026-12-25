@@ -23,6 +23,7 @@ from hops.errors import (
     HistoryTtlColumnError,
     HistoryTtlEmptyError,
     HistoryTtlEventTimeTypeError,
+    QueryError,
     WindowedAggregateEventTimeTypeError,
 )
 from hops.offline import TableOffline
@@ -1247,6 +1248,24 @@ class TestExecutedRoot:
         assert [item["amount"] for item in first[1]] == [16, 8]
 
     @FORMS
+    def test_a_start_that_is_the_end_reads_nothing(self, con, dialect):
+        # One object for both bounds, as a caller with one instant passes it.
+        statement = generate(
+            resolve(self.collect_root()), dialect, LAKE, start_time=T0, end_time=T0
+        )
+
+        assert "\"ts\" >= TIMESTAMP '2026-01-01 00:00:00.000'" in statement
+        assert "\"ts\" < TIMESTAMP '2026-01-01 00:00:00.000'" in statement
+        assert run(con, self.collect_root(), dialect, start_time=T0, end_time=T0).num_rows == 0
+        assert rows_of(
+            run(con, self.collect_root(), dialect, start_time=T0, end_time=T0 + US)
+        ) == ordered(
+            (row["user_id"], elements(up_to(row["user_id"], row["ts"])[:2]), self.profile_at(row))
+            for row in PAYMENTS
+            if row["ts"] == T0
+        )
+
+    @FORMS
     def test_aggregate_with_a_window(self, con, dialect):
         query = (
             payments.select(["user_id", "amount"])
@@ -1522,6 +1541,32 @@ class TestRefused:
 
         with pytest.raises(WindowedAggregateEventTimeTypeError, match="timestamp event times only"):
             resolve(query)
+
+    def test_a_window_joined_on_a_string_to_a_number(self):
+        # The join would match the labels '1' and '01' to the events of key 1,
+        # and the timeline would then count each event for '1' twice and for
+        # '01' not at all.
+        by_text = table(
+            "shop",
+            "cases",
+            {"case_id": "bigint", "user_id": "varchar(8)", "ts": "datetime(6)"},
+            ["case_id"],
+            "ts",
+        )
+
+        def joined(of, **window):
+            return by_text.select(["case_id"]).join(
+                of.select(["amount"]).aggregate({"amount": ["sum"]}, **window), on=["user_id"]
+            )
+
+        for query in (joined(payments, window=60), joined(expiring)):
+            with pytest.raises(QueryError, match="both strings or both not"):
+                generate(resolve(query), "duckdb", LAKE)
+        # Without a window the join decides, in either form.
+        for dialect in (DUCKDB, RANK_FORM):
+            assert "hopsworks_label" not in generate(resolve(joined(payments)), dialect, LAKE)
+        # Two numbers of different widths are one value in either place.
+        generate(resolve(aggregated(narrow, window=60)), "duckdb", LAKE)
 
 
 class TestFeatureView:

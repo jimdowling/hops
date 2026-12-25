@@ -84,7 +84,8 @@ def check(lake, name, key):
 
     quoted = ".".join(f'"{part}"' for part in relation.parts)
     at = "" if relation.snapshot is None else f" AT (VERSION => {relation.snapshot})"
-    raw = lake.execute(f"SELECT * FROM {quoted}{at}").to_pylist()
+    # A table without a snapshot is read as no rows, whatever it holds by now.
+    raw = [] if relation.empty else lake.execute(f"SELECT * FROM {quoted}{at}").to_pylist()
     if relation.mode == "append":
         last = {}
         for row in sorted(raw, key=lambda row: (row[CHECKPOINT], row[SEQUENCE])):

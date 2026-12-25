@@ -345,7 +345,6 @@ class Transformations:
         features = set(self._types)
         labels = set(self._labels)
         on_demand_outputs = set(self._on_demand.outputs)
-        model_dependent_outputs = set(self._model_dependent.outputs)
         for function in self._on_demand.functions:
             for name in function.udf.features:
                 if name in labels:
@@ -365,7 +364,10 @@ class Transformations:
         for function in self._model_dependent.functions:
             for name in function.udf.features:
                 known = name in features or name in on_demand_outputs
-                if not known and name not in model_dependent_outputs:
+                # A function that replaces its input reads the column as it
+                # was, so its own output is no source of it.
+                producer = self._model_dependent.producer(name)
+                if not known and (producer is None or producer is function):
                     raise TransformationError(
                         f"{name!r}, which the transformation function {function.name} reads, is "
                         "neither a feature of the feature view nor an output of another "
@@ -389,6 +391,20 @@ class Transformations:
                         f"the transformation function {function.name} reads a label, so it "
                         f"runs for training data only; it cannot replace or drop {changed}, "
                         "which a feature vector would still have"
+                    )
+        # Statistics are kept by name, here and in a saved view, so a name
+        # stands for one column: as the data has it, or as one function left it.
+        read: dict[str, tuple[TransformationFunction | None, TransformationFunction]] = {}
+        for function in self._model_dependent.nodes:
+            for name in function.udf.statistics_features:
+                producer = self._model_dependent.producer(name)
+                column = None if producer is function else producer
+                first = read.setdefault(name, (column, function))
+                if first[0] is not column:
+                    raise TransformationError(
+                        f"{first[1].name} and {function.name} read the statistics of {name!r}, "
+                        "one before a function replaces that column and one after; give the "
+                        "replacement another name with alias()"
                     )
 
     @staticmethod
@@ -423,10 +439,14 @@ class Transformations:
         request, or else from the entry: those that are no column of a feature
         vector and no output of a function."""
         read = {name for name in self._types if name not in self._training_helpers}
-        read.update(self._on_demand.outputs, self._serving.outputs)
         names: dict[str, None] = {}
-        for function in (*self._on_demand.nodes, *self._serving.nodes):
-            names.update(dict.fromkeys(name for name in function.udf.features if name not in read))
+        for graph in (self._on_demand, self._serving):
+            for function in graph.nodes:
+                for name in function.udf.features:
+                    # A function that replaces its input is no source of it.
+                    if name not in read and graph.producer(name) in (None, function):
+                        names[name] = None
+            read.update(graph.outputs)
         return tuple(names)
 
     def inputs(self, *, online: bool, transform: bool = True) -> tuple[str, ...]:
@@ -1080,10 +1100,22 @@ def _run_pandas(
     pandas = _pandas()
     udf = function.udf
 
+    def nullable(kind: pa.DataType) -> Any:
+        if pa.types.is_boolean(kind):
+            return pandas.BooleanDtype()
+        sign = "U" if pa.types.is_unsigned_integer(kind) else ""
+        return getattr(pandas, f"{sign}Int{kind.bit_width}Dtype")()
+
     def series(values: pa.Array | list[Any], name: str) -> Any:
-        if isinstance(values, pa.Array):
-            return values.to_pandas().rename(name)
-        return pandas.Series(values, name=name)
+        if not isinstance(values, pa.Array):
+            return pandas.Series(values, name=name)
+        # Ported from arrow_udf._to_pandas. Beside a missing value pandas
+        # holds integers as float64, which is exact up to 2**53 only and not
+        # the type a vector without one gets, and booleans as objects.
+        kind = values.type
+        if values.null_count and (pa.types.is_integer(kind) or pa.types.is_boolean(kind)):
+            return values.to_pandas(types_mapper=nullable).rename(name)
+        return values.to_pandas().rename(name)
 
     def call(arguments: Sequence[pa.Array | list[Any]], rows: int) -> list[pa.Array]:
         given = [series(values, name) for values, name in zip(arguments, udf.features)]

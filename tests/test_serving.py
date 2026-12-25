@@ -35,6 +35,11 @@ class FakeConnection:
     `requests` lists what was asked: `("batch", [(table, key, columns), ...])`
     and `("query", statement, database)`, and `timeouts` the timeout each
     request was given. A request takes `delay` seconds.
+
+    Two things are as RonDB has them and SQLite would not by itself. A string
+    column compares as its collation says: without case for a `_ci` one, and
+    without the spaces at its end for a `_bin` one that is not `_0900_bin`. A
+    FLOAT in the result of a statement has six digits.
     """
 
     def __init__(self, *tables):
@@ -50,8 +55,17 @@ class FakeConnection:
         for table in tables:
             self.create(table)
 
+    @staticmethod
+    def _collated(column):
+        collation = column.type.collation.lower()
+        if collation.endswith("_ci"):
+            return f"`{column.name}` COLLATE NOCASE"
+        if collation.endswith("_bin") and not collation.endswith("_0900_bin"):
+            return f"`{column.name}` COLLATE RTRIM"
+        return f"`{column.name}`"
+
     def create(self, table):
-        columns = ", ".join(f"`{name}`" for name in table.schema.column_names)
+        columns = ", ".join(self._collated(column) for column in table.schema.columns)
         key = ", ".join(f"`{name}`" for name in table.primary_key)
         self.db.execute(f"CREATE TABLE `{table.name}` ({columns}, PRIMARY KEY ({key}))")
 
@@ -116,10 +130,15 @@ class FakeConnection:
     def query(self, sql, database=None, *, arrow=False, types=None, timeout=None):
         self._asked(("query", sql, database), timeout)
         types = types or {}
-        return [
+        rows = [
             {name: self._read(value, types.get(name)) for name, value in dict(row).items()}
             for row in self.db.execute(sql.rstrip(";")).fetchall()
         ]
+        for row in rows:
+            for name, value in row.items():
+                if value is not None and name in types and types[name].kind == "float":
+                    row[name] = float(f"{value:.6g}")
+        return rows
 
     def statements(self):
         return [request[1] for request in self.requests if request[0] == "query"]
@@ -372,6 +391,29 @@ class TestFollowedKeys:
         assert [vector["o_country"] for vector in vectors] == ["NO", "FI"]
         assert [len(operations) for operations in db.batches()] == [3, 1]
 
+    def test_a_key_the_first_round_read_is_not_read_again(self, db):
+        # Accounts 1 and 5 have one owner: the entry gives it for one, the
+        # root's row for the other.
+        db.insert(accounts, [{"account_id": 5, "owner_id": 10, "plan": "duo", "balance": 0.0}])
+
+        vectors = self.query_plan().read(
+            db, [{"account_id": 1, "o_owner_id": 10}, {"account_id": 5}]
+        )
+
+        assert [vector["o_country"] for vector in vectors] == ["SE", "SE"]
+        assert [name for name, _, _ in db.batches()[0]] == ["accounts", "accounts", "owners"]
+        assert len(db.batches()) == 1
+
+    def test_a_row_the_first_round_missed_is_missing_for_every_entry_that_has_its_key(self, db):
+        db.insert(accounts, [{"account_id": 5, "owner_id": 77, "plan": "duo", "balance": 0.0}])
+
+        vectors = self.query_plan().read(
+            db, [{"account_id": 1, "o_owner_id": 77}, {"account_id": 5}], allow_missing=True
+        )
+
+        assert [vector["o_country"] for vector in vectors] == [None, None]
+        assert len(db.batches()) == 1
+
     def test_a_root_row_without_the_value_leaves_the_features_missing(self, db):
         plan = self.query_plan()
 
@@ -510,6 +552,10 @@ class TestAggregates:
         first, second = db.statements()[:2], db.statements()[2:]
         assert [re.search(r"= (\d+);", s).group(1) for s in first] == ["1", "10"]
         assert sorted(re.search(r"= (\d+);", s).group(1) for s in second) == ["1", "2"]
+        db.requests.clear()
+        # The second entry's key is the first entry's: one statement reads both.
+        both = plan.read(db, [{"account_id": 1, "owner_account_id": 10}, {"account_id": 1}])
+        assert both == followed * 2 and len(db.statements()) == 2
 
     def test_a_composite_key_is_read_entity_by_entity(self):
         clicks = declare(
@@ -528,18 +574,20 @@ class TestAggregates:
         assert len(db.statements()) == 2
 
     @pytest.mark.parametrize(
-        ("collation", "grouped"),
+        ("collation", "grouped", "sums"),
         [
-            ("", False),
-            ("utf8mb4_0900_ai_ci", False),
-            ("utf8mb4_general_ci", False),
-            ("utf8mb4_bin", True),
-            ("utf8mb4_0900_as_cs", True),
-            ("binary", True),
+            # Compared by code point and not padded: every key is its own.
+            ("utf8mb4_0900_bin", True, [1, 2, 4, None]),
+            # Padded: "a" and "a " are one entity for the server.
+            ("utf8mb4_bin", False, [5, 2, 5, None]),
+            # Without case: "a" and "A" are one.
+            ("utf8mb4_0900_ai_ci", False, [3, 3, 4, None]),
+            # Not known, as in a schema declared in code.
+            ("", False, [1, 2, 4, None]),
         ],
     )
-    def test_a_string_key_is_grouped_only_under_a_collation_that_tells_all_apart(
-        self, collation, grouped
+    def test_a_string_key_is_grouped_only_under_a_collation_that_tells_every_key_apart(
+        self, collation, grouped, sums
     ):
         named = declare(
             "named",
@@ -552,14 +600,69 @@ class TestAggregates:
             event_time="ts",
         )
         db = FakeConnection(named)
-        db.insert(named, [{"name": "a", "ts": NOW, "n": 1}, {"name": "A", "ts": NOW, "n": 2}])
+        db.insert(
+            named,
+            [
+                {"name": "a", "ts": NOW, "n": 1},
+                {"name": "A", "ts": ago(seconds=1), "n": 2},
+                {"name": "a ", "ts": ago(seconds=2), "n": 4},
+            ],
+        )
         plan = plan_of(named.select([]).aggregate({"n": ["sum"]}))
+        entries = [{"name": name} for name in ("a", "A", "a ", "b")]
 
-        vectors = plan.read(db, [{"name": "a"}, {"name": "A"}, {"name": "b"}])
+        vectors = plan.read(db, entries)
 
         assert (plan.reads[0].grouped is not None) is grouped
-        assert vectors == [{"n_sum": 1}, {"n_sum": 2}, {"n_sum": None}]
-        assert len(db.statements()) == (1 if grouped else 3)
+        assert [vector["n_sum"] for vector in vectors] == sums
+        assert len(db.statements()) == (1 if grouped else 4)
+        # One entity alone gets what it gets in a batch.
+        assert [plan.read(db, [entry])[0]["n_sum"] for entry in entries] == sums
+
+    @pytest.mark.parametrize(
+        "collation", ["utf8mb4_general_ci", "utf8mb4_0900_as_cs", "latin1_bin"]
+    )
+    def test_other_collations_group_keys_that_differ(self, collation):
+        named = declare(
+            "named",
+            {"name": ColumnType("string", length=32, collation=collation), "ts": "datetime"},
+            ["name", "ts"],
+            event_time="ts",
+        )
+
+        assert plan_of(named.select([]).aggregate({"*": ["count"]})).reads[0].grouped is None
+
+    @pytest.mark.parametrize(("kind", "grouped"), [("float", False), ("double", True)])
+    def test_a_float_key_is_read_entity_by_entity(self, kind, grouped):
+        # The next float above 1, which RonSQL prints as 1 in a grouped row.
+        above_one = 1.0000001192092896
+        measured = declare(
+            "measured", {"k": kind, "ts": "datetime", "n": "int"}, ["k", "ts"], event_time="ts"
+        )
+        db = FakeConnection(measured)
+        db.insert(measured, [{"k": above_one, "ts": NOW, "n": 7}])
+        plan = plan_of(measured.select([]).aggregate({"n": ["sum"]}))
+
+        vectors = plan.read(db, [{"k": above_one}, {"k": 1.0}])
+
+        assert (plan.reads[0].grouped is not None) is grouped
+        assert vectors == [{"n_sum": 7}, {"n_sum": None}]
+
+    def test_an_aggregate_named_as_the_key_is_read_entity_by_entity(self):
+        counted = declare(
+            "counted", {"count": "int", "ts": "datetime", "n": "int"}, ["count", "ts"], "ts"
+        )
+        db = FakeConnection(counted)
+        db.insert(
+            counted,
+            [{"count": 5, "ts": NOW, "n": 1}, {"count": 5, "ts": ago(seconds=1), "n": 1}],
+        )
+        plan = plan_of(counted.select([]).aggregate({"*": ["count"]}))
+
+        vectors = plan.read(db, [{"count": 5}, {"count": 6}])
+
+        assert plan.reads[0].grouped is None
+        assert vectors == [{"count": 2}, {"count": 0}]
 
 
 class TestCollects:
@@ -627,6 +730,58 @@ class TestCollects:
         [vector] = plan_of(query).read(db, [{"account_id": 1}])
 
         assert [row["amount"] for row in vector["tx_collect"]] == [50, -5]
+
+    def test_a_table_named_as_the_statements_first_step_is_read(self):
+        t = declare("t", {"id": "int", "ts": "datetime", "v": "int"}, ["id", "ts"], "ts")
+        db = FakeConnection(t)
+        db.insert(t, [{"id": 1, "ts": NOW, "v": 10}, {"id": 1, "ts": ago(hours=1), "v": 20}])
+
+        [vector] = plan_of(t.select(["v"]).collect(3)).read(db, [{"id": 1}])
+
+        assert [row["v"] for row in vector["t_collect"]] == [10, 20]
+        assert db.statements()[0].startswith("WITH t1 AS (SELECT `id`, `ts`, `v` FROM `t` WHERE")
+
+    def ranked(self, collation):
+        return declare(
+            "ranked",
+            {
+                "id": "int",
+                "rank_name": ColumnType("string", length=16, collation=collation),
+                "v": "int",
+            },
+            ["id", "rank_name"],
+        )
+
+    def test_a_string_order_column_is_sorted_as_the_server_orders_it(self):
+        ranked = self.ranked("utf8mb4_bin")
+        db = FakeConnection(ranked)
+        db.insert(ranked, [{"id": 1, "rank_name": name, "v": 1} for name in ("Z", "a", "b")])
+        plan = plan_of(ranked.select(["v"]).collect(2, order_by="rank_name"))
+
+        [vector] = plan.read(db, [{"id": 1}])
+
+        assert [row["rank_name"] for row in vector["ranked_collect"]] == ["b", "a"]
+
+    @pytest.mark.parametrize("collation", ["utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", ""])
+    def test_a_string_order_column_that_is_not_ordered_by_code_point_is_refused(self, collation):
+        # Under a collation without case the server gives "Z" and "b" as the
+        # two last of "Z", "a", "b"; sorted here they would come as "b", "Z".
+        ranked = self.ranked(collation)
+        query = ranked.select(["v"]).collect(2, order_by="rank_name")
+
+        with pytest.raises(errors.UnservableError, match="orders by the string column rank_name"):
+            plan_of(query)
+        resolved = resolve(query, AliasConvention.PERSISTED)
+        with pytest.raises(errors.UnservableError, match="rank_name"):
+            serving.scan_rows(resolved, keys_of(resolved), resolved.features, None, {"id": 1})
+
+    def test_a_text_column_cannot_be_collected(self):
+        noted = declare(
+            "noted", {"id": "int", "ts": "datetime", "note": "text"}, ["id", "ts"], "ts"
+        )
+
+        with pytest.raises(errors.UnservableError, match="column note of table noted is a TEXT"):
+            plan_of(noted.select(["note"]).collect(2))
 
     def test_a_table_without_an_ordered_index_is_refused(self):
         hashed = hops.Table(
@@ -716,6 +871,35 @@ class TestChains:
             {"plan": "free", "tier": 1, "region_name": "Vestlandet"},
         ]
         assert [request[0] for request in db.requests] == ["batch", "batch", "query"]
+
+    def test_a_joined_table_named_as_the_statements_first_step_is_read(self):
+        b = declare("b", {"id": "int", "label": "varchar(8)"}, ["id"])
+        db = FakeConnection(owners, b)
+        db.insert(owners, OWNERS)
+        db.insert(b, [{"id": 100, "label": "north"}])
+        directory = declare("directory", {"owner_id": "int", "listed": "int"}, ["owner_id"])
+        query = directory.select(["owner_id"]).join(
+            owners.select(["tier"]).join(
+                b.select(["label"]), left_on=["region_id"], right_on=["id"]
+            ),
+            on=["owner_id"],
+        )
+
+        vectors = plan_of(query).read(db, [{"owner_id": 10}, {"owner_id": 20}], allow_missing=True)
+
+        assert [vector["label"] for vector in vectors] == ["north", None]
+        assert "WITH `b1` AS (" in db.statements()[0] and "JOIN `b` AS `j2`" in db.statements()[0]
+
+    def test_a_text_or_blob_or_bit_column_under_a_join_cannot_be_read(self):
+        for kind in ("text", "blob", "bit(8)"):
+            notes = declare("notes", {"region_id": "int", "note": kind}, ["region_id"])
+            query = accounts.select(["plan"]).join(
+                owners.select(["tier"]).join(notes.select(["note"]), on=["region_id"]),
+                on=["owner_id"],
+            )
+
+            with pytest.raises(errors.UnservableError, match="column note of table notes is a"):
+                plan_of(query)
 
     def test_a_mix_of_inner_and_left_joins_is_refused(self):
         query = accounts.select(["plan"]).join(
@@ -869,6 +1053,22 @@ class TestDeadline:
         )
         assert [request[0] for request in db.requests] == ["batch", "query"]
 
+    def test_an_answer_that_comes_after_the_time_is_up_is_a_timeout(self, db):
+        # A connection that takes longer than it is given: the only request
+        # of the read is answered, late.
+        db.delay = 0.2
+        plan = plan_of(accounts.select(["plan"]))
+
+        with pytest.raises(errors.UnavailableError, match="within its timeout of 0.05 seconds"):
+            plan.read(db, [{"account_id": 1}], timeout=0.05)
+        assert len(db.requests) == 1
+
+    def test_a_read_that_sends_nothing_does_not_run_out_of_time(self, db):
+        plan = plan_of(accounts.select(["account_id"]))
+
+        assert plan.read(db, [{"account_id": 1}], timeout=0) == [{"account_id": 1}]
+        assert db.requests == []
+
     def test_a_request_without_an_answer_in_time_is_the_timeout_of_the_read(self, db):
         unanswered = errors.UnavailableError(0, "no answer from the server: timeout")
 
@@ -956,6 +1156,21 @@ class TestRequestsAtOnce:
             busy.shutdown()
 
         assert vectors == [{"tx_collect": []}] * 5 and slow.most == 1
+
+    def test_the_child_of_a_fork_gets_a_lock_that_nobody_holds(self, monkeypatch):
+        # What the child of a fork finds when another thread held the lock:
+        # the lock held, and the thread that would release it gone.
+        held = threading.Lock()
+        held.acquire()
+        monkeypatch.setattr(serving, "_pool_lock", held)
+        monkeypatch.setattr(serving, "_pool", None)
+
+        serving._forget_pool()
+
+        assert serving._pool_lock is not held and not serving._pool_lock.locked()
+        vectors = self.plan().read(self.Slow({}), [{"account_id": key} for key in (1, 2)])
+        assert vectors == [{"tx_collect": []}] * 2
+        serving._pool.shutdown()
 
     def test_one_request_runs_on_the_calling_thread(self):
         threads = []

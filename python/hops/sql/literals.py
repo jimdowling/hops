@@ -18,9 +18,12 @@ import math
 import re
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hops.errors import IdentifierError, LiteralError
+
+if TYPE_CHECKING:
+    from hops.schema import ColumnType
 
 RONSQL = "ronsql"
 DUCKDB = "duckdb"
@@ -136,15 +139,44 @@ def render_literal(value: Any, feature_type: str, dialect: str) -> str:
     return _date_text(typed, dialect)
 
 
+def check_column_range(value: Any, column_type: ColumnType) -> None:
+    """Checks a value that `coerce_value` gave against the column itself, whose
+    feature type is wider: a tinyint and an int unsigned are both integers of
+    more bits there, and a decimal has no sign.
+
+    Raises `LiteralError` for an integer outside the width and sign of an
+    integer column, and for a negative number in an unsigned decimal column.
+    RonSQL refuses a statement with such a literal
+    (RonSQLPreparer::encode_constant), so it is refused in every dialect.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
+        return
+    if column_type.kind == "integer" and column_type.bits > 0:
+        bits = column_type.bits
+        if column_type.unsigned:
+            low, high = 0, 2**bits - 1
+        else:
+            low, high = -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
+        kind = f"{bits}-bit integer"
+    elif column_type.kind == "decimal" and column_type.unsigned:
+        low, high, kind = 0, None, "decimal"
+    else:
+        return
+    if value < low or (high is not None and value > high):
+        sign = "unsigned " if column_type.unsigned else ""
+        raise LiteralError(f"{value} is outside the range of the {sign}{kind} column")
+
+
 def quote_identifier(name: str, dialect: str) -> str:
     """One part of a name, quoted: backticks for RonSQL and Spark, double quotes
     for DuckDB. A qualified name is quoted part by part and joined with dots by
     the caller.
 
     Raises `IdentifierError` for a name that is empty, longer than
-    `MAX_IDENTIFIER_BYTES`, or holds a backtick, a double quote or a control
-    character. Both quote characters are refused in every dialect, so that a
-    name that prints in one prints in all.
+    `MAX_IDENTIFIER_BYTES`, or holds a backtick, a double quote, a control
+    character or a character outside the Basic Multilingual Plane, which
+    neither MySQL nor RonSQL's lexer takes in a name. All of them are refused
+    in every dialect, so that a name that prints in one prints in all.
     """
     _check_dialect(dialect)
     if not isinstance(name, str) or not name:
@@ -155,6 +187,10 @@ def quote_identifier(name: str, dialect: str) -> str:
         if char in '`"' or _is_control(char):
             raise IdentifierError(
                 f"the name {name!r} holds a quote or a control character, which is not supported"
+            )
+        if char > "\uffff":
+            raise IdentifierError(
+                f"the name {name!r} holds a character outside the Basic Multilingual Plane"
             )
     quote = '"' if dialect == DUCKDB else "`"
     return quote + name + quote
@@ -227,18 +263,26 @@ def _decimal(value: Any, feature_type: str) -> Decimal:
     if not number.is_finite():
         raise _refuse(value, feature_type, "not a finite number")
     precision, scale = decimal_precision_scale(feature_type)
-    digits = list(number.as_tuple().digits)
-    exponent = int(number.as_tuple().exponent)
-    while exponent < 0 and len(digits) > 1 and digits[-1] == 0:
-        digits.pop()
-        exponent += 1
-    fraction_digits = max(0, -exponent)
-    integer_digits = 0 if not any(digits) else max(0, len(digits) + exponent)
-    if fraction_digits > scale:
-        raise _refuse(value, feature_type, f"more than {scale} digits after the point")
-    if integer_digits > precision - scale:
+    sign, digits, exponent = number.as_tuple()
+    digits = list(digits)
+    exponent = int(exponent)
+    if exponent >= -scale:
+        trimmed = number
+    else:
+        # RonSQL refuses a literal with more digits after the point than the
+        # column has, zeros too (decimal2bin, E_DEC_TRUNCATED), so the zeros
+        # after the scale go. A zero has no other digits.
+        while exponent < -scale and digits[-1] == 0 and len(digits) > 1:
+            digits.pop()
+            exponent += 1
+        if not any(digits):
+            exponent = -scale
+        elif exponent < -scale:
+            raise _refuse(value, feature_type, f"more than {scale} digits after the point")
+        trimmed = Decimal((sign, tuple(digits), exponent))
+    if any(digits) and len(digits) + exponent > precision - scale:
         raise _refuse(value, feature_type, "out of range")
-    return number
+    return trimmed
 
 
 def _float(value: Any, feature_type: str, base: str) -> float:

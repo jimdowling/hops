@@ -484,6 +484,116 @@ class TestChains:
             chain_statements(node, {"region_name"}, grouped=True)
 
 
+class TestNames:
+    """A statement's own names keep clear of the tables and columns it reads,
+    and its result columns of each other."""
+
+    def test_a_table_named_t_is_collected_under_another_name(self):
+        # RonSQL refuses `WITH t AS (... FROM t ...)`: "CTE 't' must contain
+        # at least one aggregate function".
+        for name in ("t", "T"):
+            history = table(name, {"id": "int", "ts": "datetime", "v": "int"}, ["id", "ts"], "ts")
+
+            text = collect_statement(root_of(history.select(["v"]).collect(3))).text
+
+            assert text == (
+                f"WITH t1 AS (SELECT `id`, `ts`, `v` FROM `{name}` WHERE `id` = ? "
+                "ORDER BY `ts` DESC LIMIT 3) SELECT `id`, `ts`, `v` FROM t1;"
+            )
+
+    def chain(self, root_name="profiles_1", nested_name="regions_1", hop="region_id"):
+        root = table(root_name, {"user_id": "bigint", hop: "int", "tier": "int"}, ["user_id"])
+        nested = table(nested_name, {hop: "int", "region_name": "varchar(8)"}, [hop])
+        query = labels.select(["label"]).join(
+            root.select(["tier"]).join(nested.select(["region_name"]), on=[hop]), on=["user_id"]
+        )
+        [template] = chain_statements(resolve(query, PERSISTED).node(1), {"region_name"})
+        return template.text
+
+    def test_a_joined_table_named_b_does_not_meet_a_first_step_of_its_name(self):
+        # RonSQL looks `b` up among the statement's own names first: the join
+        # would be to the first step, which it refuses.
+        text = self.chain(nested_name="b")
+
+        assert text.startswith("WITH `b1` AS (SELECT `region_id`, COUNT(*) AS `hw_cnt`\n")
+        assert text.endswith("FROM `b1`\nJOIN `b` AS `j2` ON `j2`.`region_id` = `b1`.`region_id`;")
+        assert "WITH `b1` AS (" in self.chain(root_name="B")
+        assert "WITH `b2` AS (" in self.chain(root_name="b", nested_name="b1")
+
+    def test_a_join_column_named_as_the_count_gets_another_name_for_the_count(self):
+        text = self.chain(hop="hw_cnt")
+
+        assert text.startswith("WITH `b` AS (SELECT `hw_cnt`, COUNT(*) AS `hw_cnt1`\n")
+
+    def test_an_aggregate_named_as_the_key_has_no_batch_statement(self):
+        # RonSQL refuses "Two SELECT outputs are named `count`".
+        counted = table(
+            "counted_1", {"count": "int", "ts": "datetime", "n": "int"}, ["count", "ts"], "ts"
+        )
+        node = root_of(counted.select([]).aggregate({"*": ["count"]}))
+
+        assert aggregate_statement(node).text == (
+            "SELECT COUNT(*) AS `count` FROM `counted_1` WHERE `count` = ?;"
+        )
+        with pytest.raises(errors.GroupedStatementError, match="named count"):
+            aggregate_statement(node, grouped=True)
+
+
+class TestColumnTypes:
+    """RonSQL neither returns nor aggregates a TEXT, BLOB or BIT column."""
+
+    noted = table(
+        "noted_1",
+        {
+            "id": "int",
+            "ts": "datetime",
+            "n": "int",
+            "note": "text",
+            "raw": "blob",
+            "flags": "bit(8)",
+            "small": "varbinary(8)",
+        },
+        ["id", "ts"],
+        "ts",
+    )
+
+    def test_a_text_column_cannot_be_collected(self):
+        with pytest.raises(errors.UnservableError, match="column note of table noted_1 is a TEXT"):
+            collect_statement(root_of(self.noted.select(["note"]).collect(2)))
+
+    @pytest.mark.parametrize(
+        ("spec", "kind"),
+        [({"note": ["max"]}, "TEXT"), ({"raw": ["count"]}, "BLOB"), ({"flags": ["count"]}, "BIT")],
+    )
+    def test_such_a_column_cannot_be_aggregated(self, spec, kind):
+        node = root_of(self.noted.select([]).aggregate(spec))
+
+        with pytest.raises(errors.UnservableError, match=f"is a {kind} column"):
+            aggregate_statement(node)
+        assert aggregate_statement(root_of(self.noted.select([]).aggregate({"small": ["count"]})))
+
+    @pytest.mark.parametrize(
+        ("column", "kind"), [("note", "TEXT"), ("raw", "BLOB"), ("flags", "BIT")]
+    )
+    def test_such_a_column_cannot_be_read_under_a_join(self, column, kind):
+        extra = table(
+            "extra_1",
+            {"region_id": "int", column: self.noted.schema.column(column).type},
+            ["region_id"],
+        )
+        query = labels.select(["label"]).join(
+            profiles.select(["tier"]).join(extra.select([column]), on=["region_id"]),
+            on=["user_id"],
+        )
+        node = resolve(query, PERSISTED).node(1)
+
+        with pytest.raises(
+            errors.UnservableError, match=f"column {column} of table extra_1 is a {kind}"
+        ):
+            chain_statements(node, {column})
+        assert chain_statements(node, {"tier"}) == ()
+
+
 class TestKeys:
     def test_a_binary_key_cannot_be_written_into_a_statement(self):
         hashed = table(

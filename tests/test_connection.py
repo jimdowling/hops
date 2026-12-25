@@ -10,7 +10,7 @@ import pyarrow as pa
 import pytest
 
 import hops
-from hops.schema import TableSchema
+from hops.schema import ColumnType, TableSchema
 from rest_standin import Standin
 
 SCHEMA_REPLY = {
@@ -238,3 +238,38 @@ def test_the_library_imports_without_the_compiled_extension():
         [sys.executable, "-c", program], capture_output=True, text=True, check=False
     )
     assert (done.returncode, done.stdout.strip()) == (0, "no extension"), done.stderr
+
+
+def test_float_with_a_precision_is_single_or_double_as_mysql_reads_it(server):
+    types = ("float", "float(24)", "float(25)", "float(53)", "float(7,3)", "float unsigned")
+    kinds = [ColumnType.parse(text).kind for text in types]
+    assert kinds == ["float", "float", "double", "double", "float", "float"]
+    with pytest.raises(ValueError, match="float\\(54\\)"):
+        ColumnType.parse("float(54)")
+    table = server.connection().table(
+        "t", schema={"id": "int", "v": "float(53)"}, primary_key=["id"]
+    )
+    server.reply({"result": [{"code": 200}]})
+    # 16777217 is not a value of a single precision float.
+    table.insert({"id": 1, "v": 16777217})
+    written = server.requests[0].operations[0]["body"]["writeColumns"]
+    assert written == [{"column": "v", "value": 16777217.0}]
+
+
+def test_a_table_that_a_server_without_logins_does_not_have_is_not_found(server):
+    server.reply("Table does not exist. Database: shop Table: orders", 404)
+    with pytest.raises(hops.NotFoundError, match="Table does not exist"):
+        server.connection().table("orders")
+
+
+def test_a_schema_read_from_a_server_is_of_one_table_at_one_version():
+    stored = TableSchema.from_json(SCHEMA_REPLY)
+    assert stored.check_declared(TableSchema.from_json(SCHEMA_REPLY)) == []
+    altered = TableSchema.from_json(SCHEMA_REPLY | {"schemaVersion": 2})
+    replaced = TableSchema.from_json(SCHEMA_REPLY | {"tableId": 13})
+    assert altered.check_declared(stored) == ["it is table 12 at version 2, not at version 1"]
+    assert replaced.check_declared(stored) == ["it is table 13 at version 1, not table 12"]
+    declared = TableSchema.declare(
+        "shop", "orders", {"id": "bigint", "total": "decimal(10,2)"}, ["id"]
+    )
+    assert altered.check_declared(declared) == []

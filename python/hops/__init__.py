@@ -15,11 +15,11 @@ from hops.feature import Feature
 from hops.feature_view import FeatureView
 from hops.filter import Filter, Logic
 from hops.join import Join
-from hops.offline import offline
+from hops.offline import TableOffline, offline
 from hops.query import Query
 from hops.schema import Column, ColumnType, Index, Ring, TableSchema
 from hops.table import Table
-from hops.udf import udf
+from hops.udf import TransformationStatistics, udf
 
 __version__ = "5.5.0"
 
@@ -40,7 +40,9 @@ __all__ = [
     "Ring",
     "RonDBError",
     "Table",
+    "TableOffline",
     "TableSchema",
+    "TransformationStatistics",
     "UnavailableError",
     "UnknownOutcomeError",
     "__version__",

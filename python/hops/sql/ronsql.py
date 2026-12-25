@@ -15,7 +15,7 @@ database, and its tables are named without it.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -72,6 +72,8 @@ _KEY_TYPES = (
     "timestamp",
 )
 _BIGINT = ColumnType("integer", bits=64)
+# Column kinds that RonSQL neither returns nor aggregates, by their SQL names.
+_UNREADABLE = {"text": "TEXT", "blob": "BLOB", "bit": "BIT"}
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,29 @@ class _Statement:
 
 def _name(name: str) -> str:
     return quote_identifier(name, RONSQL)
+
+
+def _free_name(name: str, taken: Iterable[str]) -> str:
+    """`name`, or `name` with a number after it, that is none of `taken`
+    whatever the case. A statement gives names of its own to a first step and
+    to a column; RonSQL looks a table up among them before the tables of the
+    database, so one that a table of the statement has would hide the table."""
+    used = {other.lower() for other in taken}
+    free, number = name, 0
+    while free.lower() in used:
+        number += 1
+        free = f"{name}{number}"
+    return free
+
+
+def _check_readable(node: ResolvedNode, columns: Iterable[str]) -> None:
+    for column in columns:
+        kind = node.table.schema.column(column).type.kind
+        if kind in _UNREADABLE:
+            raise errors.UnservableError(
+                f"column {column} of table {node.table.name} is a {_UNREADABLE[kind]} column, "
+                "which a RonSQL statement neither returns nor aggregates"
+            )
 
 
 def _key_slot(node: ResolvedNode, column: str, role: str = KEY) -> Slot:
@@ -245,20 +270,29 @@ def aggregate_statement(node: ResolvedNode, *, grouped: bool = False) -> Templat
     rows has no row there, and one row of an empty count in the other form.
 
     Raises `GroupedStatementError` for `grouped` when the entity key has more
-    than one column, an `OnlineFilterError` for a filter that cannot be
-    applied, and `AggregateKeyLayoutError` when the primary key does not end in
-    the event time. Ported from PreparedStatementBuilder.applyRonsqlAggregate
-    and aggregateOutputs.
+    than one column or an output has the key column's name, an
+    `OnlineFilterError` for a filter that cannot be applied,
+    `AggregateKeyLayoutError` when the primary key does not end in the event
+    time, and `UnservableError` for an aggregate of a TEXT, BLOB or BIT column.
+    Ported from PreparedStatementBuilder.applyRonsqlAggregate and
+    aggregateOutputs.
     """
     spec = node.aggregate
     if spec is None or spec.event_time is None:
         raise ValueError(f"table {node.table.name} is not aggregated")
     _check_history_key(node)
+    _check_readable(node, (column.name for output in spec.outputs for column in output.columns))
     keys = node.entity_key
     if grouped and len(keys) != 1:
         raise errors.GroupedStatementError(
             f"the entity key of table {node.table.name} has {len(keys)} columns; a statement "
             "over a batch of entities takes a key of one"
+        )
+    if grouped and any(output.name == keys[0] for output in spec.outputs):
+        # RonSQL refuses two result columns of one name.
+        raise errors.GroupedStatementError(
+            f"an aggregate of table {node.table.name} is named {keys[0]}, the name under "
+            "which a statement over a batch returns the entity key"
         )
     types = {output.name: _aggregate_type(node, output) for output in spec.outputs}
     outputs = ", ".join(
@@ -299,9 +333,10 @@ def collect_statement(node: ResolvedNode, *, limit: int | None = None) -> Templa
     There is no form over a batch of entities, since a limit counts the rows
     of all of them.
 
-    Raises an `OnlineFilterError` for a filter that cannot be applied and
+    Raises an `OnlineFilterError` for a filter that cannot be applied,
     `CollectKeyLayoutError` when the primary key does not end in the order
-    column. Ported from PreparedStatementBuilder.buildRonsqlCollectTemplate and
+    column, and `UnservableError` for a collected TEXT column. Ported from
+    PreparedStatementBuilder.buildRonsqlCollectTemplate and
     collectSourceFeatures.
     """
     spec = node.collect
@@ -310,14 +345,16 @@ def collect_statement(node: ResolvedNode, *, limit: int | None = None) -> Templa
     _check_history_key(node)
     table = node.table
     names = list(dict.fromkeys([*table.primary_key, *(column.name for column in spec.fields)]))
+    _check_readable(node, names)
     columns = ", ".join(_name(name) for name in names)
     count = spec.n if limit is None else min(spec.n, limit)
+    step = _free_name("t", [table.name])
     statement = _Statement()
-    statement.add(f"WITH t AS (SELECT {columns} FROM {_name(table.name)} WHERE ")
+    statement.add(f"WITH {step} AS (SELECT {columns} FROM {_name(table.name)} WHERE ")
     _where_keys(statement, node, node.entity_key)
     statement.add(_where_filter(node))
     statement.add(
-        f" ORDER BY {_name(spec.order_by.name)} DESC LIMIT {count:d}) SELECT {columns} FROM t;"
+        f" ORDER BY {_name(spec.order_by.name)} DESC LIMIT {count:d}) SELECT {columns} FROM {step};"
     )
     return statement.template(
         table.database, {name: table.schema.column(name).type for name in names}
@@ -343,7 +380,8 @@ def chain_statements(
     per key that finds rows, with the key in a column of the key column's name.
 
     Raises `MixedJoinSubtreeError`, `PartialKeyHopError` and
-    `CrossDatabaseStatementError` for joins no statement follows, and
+    `CrossDatabaseStatementError` for joins no statement follows,
+    `UnservableError` for a served TEXT, BLOB or BIT column, and
     `GroupedStatementError` for `grouped` when the primary key of `root` has
     more than one column or a served feature has the key column's name.
     Ported from PreparedStatementBuilder.buildRonsqlSnowflakeTemplates and
@@ -381,6 +419,7 @@ def chain_statements(
                 f"the join of table {table} under table {root.table.name} is not on the "
                 f"whole primary key of {table} ({', '.join(node.table.primary_key)})"
             )
+        _check_readable(node, (o.source for o in node.outputs if o.name in served))
         if grouped and any(o.name == key[0] for o in node.outputs if o.name in served):
             raise errors.GroupedStatementError(
                 f"a feature of table {table} is named {key[0]}, the name under which a "
@@ -426,6 +465,7 @@ def _chain_statement(
     """One statement: `traversed` are the joined nodes it follows, a parent
     before its children, and `projected` those whose features it returns."""
     key = root.table.primary_key
+    step = _free_name("b", [root.table.name, *(node.table.name for node in traversed)])
     # The first step reads the row of `root`: its key in a batch, and the
     # columns the joins directly under it are on.
     carried = list(key) if grouped else []
@@ -433,7 +473,7 @@ def _chain_statement(
     for node in traversed:
         parent, join = parents[node.id]
         direct = parent.id == root.id
-        parent_alias = "b" if direct else f"j{parent.id}"
+        parent_alias = step if direct else f"j{parent.id}"
         alias = f"j{node.id}"
         conditions = []
         for pair in join.on:
@@ -454,14 +494,15 @@ def _chain_statement(
                 )
                 types[output.name] = node.table.schema.column(output.source).type
     if grouped:
-        projections.append(f"{_name('b')}.{_name(key[0])} AS {_name(key[0])}")
+        projections.append(f"{_name(step)}.{_name(key[0])} AS {_name(key[0])}")
         types[key[0]] = root.table.schema.column(key[0]).type
     group = ", ".join(_name(column) for column in carried)
     # RonSQL refuses a statement without an aggregate. The count, which nothing
     # reads, makes the first step one, grouped by the columns it carries.
+    count = _free_name("hw_cnt", carried)
     statement = _Statement()
     statement.add(
-        f"WITH {_name('b')} AS (SELECT {group}, COUNT(*) AS {_name('hw_cnt')}"
+        f"WITH {_name(step)} AS (SELECT {group}, COUNT(*) AS {_name(count)}"
         f"\nFROM {_name(root.table.name)}\nWHERE "
     )
     if grouped:
@@ -471,7 +512,7 @@ def _chain_statement(
     else:
         _where_keys(statement, root, key)
     statement.add(
-        f"\nGROUP BY {group})\nSELECT {', '.join(projections)}\nFROM {_name('b')}{joins};"
+        f"\nGROUP BY {group})\nSELECT {', '.join(projections)}\nFROM {_name(step)}{joins};"
     )
     return statement.template(root.table.database, types, key_column=key[0] if grouped else None)
 

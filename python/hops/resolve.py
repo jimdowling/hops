@@ -18,7 +18,7 @@ from hops.feature import Feature
 from hops.filter import Filter, Logic
 from hops.join import check_prefix
 from hops.query import Query
-from hops.sql.literals import coerce_value, decimal_precision_scale
+from hops.sql.literals import check_column_range, coerce_value, decimal_precision_scale
 from hops.sql.model import (
     AGGREGATE,
     AND,
@@ -398,6 +398,14 @@ def _join_keys(left: _Draft, right: _Draft, point_in_time: bool) -> list[JoinKey
                 raise errors.FeatureNotFoundError(
                     f"Could not find join feature {name} in table: {side.table.name}"
                 )
+    repeated = [name for name in dict.fromkeys(right_on) if right_on.count(name) > 1]
+    if repeated:
+        # Both conditions would be printed, but a row is read online by one
+        # value per key column. The backend accepts the join.
+        raise errors.JoinKeyRepeatedError(
+            f"the join of table {right.table.name} names its column {repeated[0]} twice; a "
+            "key column of the joined table takes one column of the left table"
+        )
     _check_join_on_primary_key(right, right_on, point_in_time)
     return [JoinKey(left.column(lo), right.column(ro)) for lo, ro in zip(left_on, right_on)]
 
@@ -500,7 +508,7 @@ def _condition(
     if condition == Filter.IN:
         if not isinstance(value, (list, tuple, set, frozenset)) or not value:
             raise errors.FilterError(f"isin() on {column.name} needs a list of values")
-        values = tuple(coerce_value(item, column.type) for item in value if item is not None)
+        values = tuple(_typed(item, column, drafts) for item in value if item is not None)
         or_null = len(values) < len(value)
         return InList(column, values, or_null) if values else NullTest(column, True)
     if value is None:
@@ -517,10 +525,41 @@ def _condition(
             )
         if not isinstance(value, str):
             raise errors.FilterError(f"like() on {column.name} needs a pattern, a string")
-    return Comparison(column, condition, coerce_value(value, column.type))
+    return Comparison(column, condition, _typed(value, column, drafts))
+
+
+def _typed(value: Any, column: ColumnRef, drafts: list[_Draft]) -> Any:
+    """`value` as a value of the column, checked against the feature type and
+    against the width and sign of the column itself."""
+    typed = coerce_value(value, column.type)
+    check_column_range(typed, drafts[column.node_id].table.schema.column(column.name).type)
+    return typed
 
 
 def _bind(feature: Feature, draft: _Draft, drafts: list[_Draft]) -> ColumnRef:
+    """The column of the node a filtered feature belongs to. Raises
+    `AmbiguousFeatureError` for a feature that was taken from another join of
+    its table than the one this rule gives: such a filter has to be written on
+    the query of that join."""
+    node = _owner(feature, draft, drafts)
+    occurrence = feature._occurrence
+    taken_from = [
+        each
+        for each in drafts
+        if occurrence is not None and (each.join is occurrence or each.query is occurrence)
+    ]
+    # A query object that is joined twice names two nodes and decides nothing.
+    if len(taken_from) == 1 and taken_from[0] is not node:
+        raise errors.AmbiguousFeatureError(
+            f"feature {feature.name!r} was taken from the join of table "
+            f"{taken_from[0].table.name} that is node {taken_from[0].id} of the query, but a "
+            f"filter written here reads that table as node {node.id}; write the filter on the "
+            "query of that join, before joining it"
+        )
+    return node.column(feature.name)
+
+
+def _owner(feature: Feature, draft: _Draft, drafts: list[_Draft]) -> _Draft:
     """The node a filtered feature is a column of.
 
     A feature of the table of the node that holds the filter is that node's,
@@ -533,7 +572,7 @@ def _bind(feature: Feature, draft: _Draft, drafts: list[_Draft]) -> ColumnRef:
     if feature.table is None:
         for node in (draft, *drafts):
             if node.table.schema.has_column(feature.name):
-                return node.column(feature.name)
+                return node
         raise errors.FeatureNotFoundError(
             f"Filtered feature: `{feature.name}` not found in any of the tables."
         )
@@ -544,7 +583,7 @@ def _bind(feature: Feature, draft: _Draft, drafts: list[_Draft]) -> ColumnRef:
                 raise errors.FeatureNotFoundError(
                     f"Filtered feature: `{feature.name}` not found in table {node.table.name}."
                 )
-            return node.column(feature.name)
+            return node
     raise errors.FeatureNotFoundError(
         f"Filtered feature: '{feature.name}' of table {key[1]} not found in main query."
     )
@@ -657,7 +696,9 @@ def serving_keys(
 
     A required key whose name is taken gets the prefix `<table>_<node id>_`
     before its own; the backend uses the feature group's id there, which a
-    table does not have.
+    table does not have. Where that name is taken as well, a counter follows
+    the node id (`<table>_<node id>_2_`), so that no two required keys share a
+    name; the backend does not look.
     Ported from FeatureViewController.getServingKeys.
     """
     root = query.root
@@ -667,9 +708,15 @@ def serving_keys(
     keys: list[ServingKey] = []
 
     def prefix_for(name: str, prefix: str | None, node: ResolvedNode) -> str:
-        if (prefix or "") + name in taken:
-            return f"{node.table.name}_{node.id}_" + (prefix or "")
-        return prefix or ""
+        given = prefix or ""
+        if given + name not in taken:
+            return given
+        free = f"{node.table.name}_{node.id}_{given}"
+        counter = 1
+        while free + name in taken:
+            counter += 1
+            free = f"{node.table.name}_{node.id}_{counter}_{given}"
+        return free
 
     for join, node in [(None, root), *((join, join.right) for join in root.joins)]:
         if join is not None and node.id in label_only:

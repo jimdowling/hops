@@ -43,6 +43,9 @@ class Feature:
         self._table = table
         self._primary = bool(primary)
         self._event_time = bool(event_time)
+        # The root query or the join a feature was taken from with
+        # `Query.get_feature`; None for a feature of a table.
+        self._occurrence: Any = None
 
     @property
     def name(self) -> str:
@@ -65,6 +68,17 @@ class Feature:
     def event_time(self) -> bool:
         """Whether the column is the table's event time."""
         return self._event_time
+
+    def _at(self, occurrence: Any) -> Feature:
+        feature = Feature(
+            self._name,
+            self._type,
+            table=self._table,
+            primary=self._primary,
+            event_time=self._event_time,
+        )
+        feature._occurrence = occurrence
+        return feature
 
     def __lt__(self, other: Any) -> Filter:
         return Filter(self, Filter.LT, other)

@@ -60,3 +60,37 @@ def test_version_is_a_positive_integer():
     labels, _ = tables()
     with pytest.raises(FeatureViewError):
         hops.FeatureView("fraud", 0, labels.select(["is_fraud"]))
+
+
+def test_a_view_keeps_the_query_it_was_made_with():
+    labels, customers = tables()
+    joined = customers.select(["country", "tier"])
+    query = labels.select(["user_id", "ts", "is_fraud"]).join(joined, on=["user_id"])
+    fv = hops.FeatureView("fraud", 1, query)
+    saved = fv.to_dict()
+
+    query.filter(labels.is_fraud == 1)
+    joined.filter(customers.tier > 1)
+    query.join(customers.select(["tier"]), on=["user_id"], prefix="again_")
+    query.left_features.pop()
+    query.joins[0].on.append("ts")
+
+    assert fv.to_dict() == saved
+    loaded = hops.FeatureView.from_dict(fv.to_dict())
+    names = ["user_id", "ts", "is_fraud", "country", "tier"]
+    assert [f.name for f in loaded.features] == [f.name for f in fv.features] == names
+    assert loaded.resolved.root.filter is None and fv.resolved.root.filter is None
+
+
+def test_the_query_of_a_view_is_a_copy():
+    fv = view()
+    saved = fv.to_dict()
+
+    fv.query.filter(fv.query.table.is_fraud == 1)
+    fv.query.joins.clear()
+    fv.query.left_features.clear()
+
+    assert fv.query is not fv.query
+    assert fv.to_dict() == saved
+    assert [f.name for f in fv.query.features] == [f.name for f in fv.features]
+    assert fv.query.table is fv.resolved.root.table

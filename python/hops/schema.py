@@ -94,6 +94,12 @@ class ColumnType:
             return ColumnType("blob")
         if name == "double precision":
             return ColumnType("double", unsigned=bool(unsigned))
+        if name == "float" and first and not second:
+            # The one number of FLOAT(p) is a precision in bits: MySQL makes a column of up
+            # to 24 a FLOAT and one of up to 53 a DOUBLE, and has none above.
+            if number > 53:
+                raise ValueError(f"cannot read column type {text!r}")
+            name = "float" if number <= 24 else "double"
         if name in ("float", "double", "date", "year"):
             return ColumnType(name, unsigned=bool(unsigned))
         raise ValueError(f"cannot read column type {text!r}")
@@ -308,8 +314,16 @@ class TableSchema:
     def check_declared(self, declared: TableSchema) -> list[str]:
         """What a declared schema says differently from this one, the server's.
         A declared schema may name fewer columns; those it names must agree in
-        kind, and the primary key must be the same."""
+        kind, and the primary key must be the same. A schema that was itself
+        read from a server, as one kept with a saved feature view is, must also
+        be of this table as it is now: the same table id and schema version."""
         differences: list[str] = []
+        if declared.table_id is not None and self.table_id is not None:
+            now = f"it is table {self.table_id} at version {self.schema_version}"
+            if declared.table_id != self.table_id:
+                differences.append(f"{now}, not table {declared.table_id}")
+            elif declared.schema_version != self.schema_version:
+                differences.append(f"{now}, not at version {declared.schema_version}")
         if declared.primary_key != self.primary_key:
             differences.append(
                 f"primary key is {list(self.primary_key)}, declared as {list(declared.primary_key)}"

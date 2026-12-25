@@ -23,7 +23,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from hops import errors
-from hops.sql.dialect import Dialect
+from hops.sql.dialect import Dialect, free_name
 from hops.sql.model import COLUMN, ColumnRef, ResolvedNode, ResolvedQuery, columns_read
 from hops.sql.naming import MIRROR, Naming
 
@@ -46,8 +46,8 @@ def source_relation(
     table: Table, columns: Collection[str], dialect: Dialect, naming: Naming
 ) -> str:
     """What `table` is read from, without an alias: its name for a mirror-mode
-    table, a parenthesised query that gives `columns` for an append-mode table
-    and for a table read at a snapshot.
+    table, a parenthesised query that gives `columns` for an append-mode table,
+    for a table read at a snapshot and for one that has no snapshot.
 
     Raises `hops.errors.QueryError` for a ring buffer table, whose offline copy
     keeps the rows the ring has overwritten, and for a table the naming does
@@ -62,6 +62,8 @@ def source_relation(
     wanted = set(columns)
     names = [column for column in table.schema.column_names if column in wanted]
     select = ", ".join(dialect.quote(column) for column in names or table.primary_key)
+    if relation.empty:
+        return f"(SELECT {select}\nFROM {name}\nWHERE 1 = 0)"
     if relation.snapshot is not None:
         name = dialect.at_snapshot(name, relation.snapshot)
         if relation.mode == MIRROR:
@@ -83,10 +85,9 @@ def source_relation(
         return f"(SELECT {select}\nFROM {name}\nQUALIFY {newest} = 1 AND {alive})"
     # Without QUALIFY the rank is a column of a subquery. Both forms plan as one
     # window over the table in DuckDB 2.0; QUALIFY is the shorter statement.
-    ranked = f"(SELECT {select}, {operation}, {dialect.alias(newest, _RANK)}\nFROM {name})"
-    return (
-        f"(SELECT {select}\nFROM {dialect.alias(ranked, _RANKED)}\nWHERE {_RANK} = 1 AND {alive})"
-    )
+    rank = free_name(_RANK, table.schema.column_names)
+    ranked = f"(SELECT {select}, {operation}, {dialect.alias(newest, rank)}\nFROM {name})"
+    return f"(SELECT {select}\nFROM {dialect.alias(ranked, _RANKED)}\nWHERE {rank} = 1 AND {alive})"
 
 
 def node_columns(

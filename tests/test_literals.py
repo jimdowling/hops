@@ -9,10 +9,12 @@ import pandas as pd
 import pytest
 
 from hops.errors import IdentifierError, LiteralError
+from hops.schema import ColumnType
 from hops.sql.literals import (
     DIALECTS,
     MAX_STRING_LENGTH,
     base_type,
+    check_column_range,
     coerce_value,
     decimal_precision_scale,
     quote_identifier,
@@ -113,6 +115,19 @@ class TestDecimals:
     def test_what_is_not_a_finite_number_is_refused(self, value):
         with pytest.raises(LiteralError):
             coerce_value(value, "decimal(10,2)")
+
+    @ALL
+    def test_zeros_after_the_scale_are_not_digits(self, dialect):
+        # RonSQL refuses a literal with more digits after the point than the
+        # column has, zeros included (decimal2bin gives E_DEC_TRUNCATED).
+        assert coerce_value(Decimal("0.000"), "decimal(10,2)") == 0
+        assert render_literal(Decimal("0.000"), "decimal(10,2)", dialect) == "0.00"
+        assert render_literal("0.0", "decimal(20,0)", dialect) == "0"
+        assert render_literal(Decimal("1.000"), "decimal(10,2)", dialect) == "1.00"
+        assert render_literal("-12.3400", "decimal(10,2)", dialect) == "-12.34"
+        assert render_literal(Decimal("1.5"), "decimal(10,2)", dialect) == "1.5"
+        with pytest.raises(LiteralError, match="digits after the point"):
+            render_literal(Decimal("0.001"), "decimal(10,2)", dialect)
 
     def test_ronsql_integer_literal_bound_holds_for_a_decimal_without_a_point(self):
         # bigint unsigned is decimal(20,0)
@@ -331,6 +346,13 @@ class TestIdentifiers:
             quote_identifier(name, dialect)
 
     @ALL
+    def test_characters_outside_the_basic_plane_are_refused(self, dialect):
+        # Neither MySQL nor RonSQL's lexer takes them in a name.
+        assert quote_identifier("amount\uffee", dialect)[1:-1] == "amount\uffee"
+        with pytest.raises(IdentifierError, match="Basic Multilingual Plane"):
+            quote_identifier("amount\U0001f600", dialect)
+
+    @ALL
     def test_at_most_64_bytes(self, dialect):
         assert quote_identifier("a" * 64, dialect)[1:-1] == "a" * 64
         with pytest.raises(IdentifierError, match="longer than 64 bytes"):
@@ -345,6 +367,45 @@ class TestIdentifiers:
             quote_identifier(None, dialect)
         with pytest.raises(IdentifierError):
             quote_identifier(5, dialect)
+
+
+class TestColumnRange:
+    """The feature type of a column is wider than the column: a tinyint is an int."""
+
+    @pytest.mark.parametrize(
+        ("ddl", "low", "high"),
+        [
+            ("tinyint", -128, 127),
+            ("tinyint unsigned", 0, 255),
+            ("smallint", -32768, 32767),
+            ("mediumint unsigned", 0, 2**24 - 1),
+            ("int", -(2**31), 2**31 - 1),
+            ("int unsigned", 0, 2**32 - 1),
+            ("bigint", -(2**63), 2**63 - 1),
+            ("bigint unsigned", 0, 2**64 - 1),
+        ],
+    )
+    def test_integers(self, ddl, low, high):
+        column = ColumnType.parse(ddl)
+        for value in (low, high):
+            check_column_range(coerce_value(value, column.feature_type), column)
+        for value in (low - 1, high + 1):
+            # The feature type refuses it first where it is no wider than the column.
+            with pytest.raises(LiteralError, match="range"):
+                check_column_range(coerce_value(value, column.feature_type), column)
+
+    def test_an_unsigned_decimal_takes_no_negative_number(self):
+        column = ColumnType.parse("decimal(10,2) unsigned")
+
+        check_column_range(Decimal("0.00"), column)
+        check_column_range(Decimal("-1.5"), ColumnType.parse("decimal(10,2)"))
+        with pytest.raises(LiteralError, match="outside the range"):
+            check_column_range(Decimal("-1.5"), column)
+
+    def test_other_types_have_no_range_of_their_own(self):
+        check_column_range("x" * 300, ColumnType.parse("varchar(10)"))
+        check_column_range(1e300, ColumnType.parse("double"))
+        check_column_range(True, ColumnType.parse("boolean"))
 
 
 class TestRunsOnDuckDB:

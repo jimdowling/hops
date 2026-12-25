@@ -57,8 +57,10 @@ def statement(ctx: Context) -> str:
     """The statement of `ctx.query`, which is point-in-time, in the form the
     dialect's engine reads.
 
-    Raises `hops.errors.QueryError` for a joined table without event time and
-    for a filter of a joined table that reads another table's columns.
+    Raises `hops.errors.QueryError` for a joined table without event time, for
+    a filter of a joined table that reads another table's columns, and for an
+    aggregate with a window or a time-to-live joined on a string to a column
+    that is none, or the other way round.
     """
     check(ctx.query)
     return rank_statement(ctx) if takes_rank_form(ctx.query, ctx.dialect) else asof_statement(ctx)
@@ -96,6 +98,18 @@ def check(query: ResolvedQuery) -> None:
                 "table, which a point-in-time join cannot apply before it picks the row; "
                 "move those conditions to the filter of the query"
             )
+    for join in root.joins:
+        if not history.is_windowed(join.right):
+            continue
+        for key in join.on:
+            if not history.partitions_as_it_joins(key.left.type, key.right.type):
+                raise errors.QueryError(
+                    f"the aggregation on table {join.right.table.name}, bounded by a window "
+                    f"or a time-to-live, is joined on '{key.right.name}' of type "
+                    f"{key.right.type} to '{key.left.name}' of type {key.left.type}; a "
+                    "point-in-time read computes it per value of the key and needs the two "
+                    "columns to be both strings or both not"
+                )
 
 
 def _relation(

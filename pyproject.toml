@@ -8,23 +8,60 @@ version = "5.5.0"
 description = "Tables and feature views on RonDB, through its REST server"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Hopsworks AB" }]
+keywords = ["rondb", "feature store", "feature view", "online store", "iceberg", "hopsworks"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = ["pyarrow>=17"]
+
+[project.urls]
+Homepage = "https://github.com/logicalclocks/hops"
+Repository = "https://github.com/logicalclocks/hops"
+Issues = "https://github.com/logicalclocks/hops/issues"
 
 [project.optional-dependencies]
 pandas = ["pandas>=2"]
 polars = ["polars>=1"]
-duckdb = ["duckdb>=1.1"]
-dev = ["pytest>=8", "ruff>=0.6", "pandas>=2", "polars>=1", "duckdb>=1.1", "numpy>=1.26"]
+duckdb = ["duckdb>=1.3"]
+dev = ["pytest>=8", "ruff>=0.6", "pandas>=2", "polars>=1", "duckdb>=1.3", "numpy>=1.26"]
 
 [tool.maturin]
 python-source = "python"
 module-name = "hops._native"
 features = ["python", "pyo3/extension-module"]
+# The sdist is what a build from source needs. packaging/build.sh fails when it holds more.
+exclude = [
+    { path = ".github/**/*", format = "sdist" },
+    { path = ".gitignore", format = "sdist" },
+    { path = "dist/**/*", format = "sdist" },
+    { path = "packaging/**/*", format = "sdist" },
+    { path = "tests/**/*", format = "sdist" },
+]
 
 [tool.ruff]
 line-length = 100
 src = ["python", "tests"]
+
+[tool.ruff.lint.flake8-bugbear]
+# The default of a `statistics` parameter is how a transformation function says what it reads.
+extend-immutable-calls = [
+    "hops.TransformationStatistics",
+    "hops.transformation.TransformationStatistics",
+    "hops.udf.TransformationStatistics",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

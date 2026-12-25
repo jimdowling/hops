@@ -156,6 +156,18 @@ def _shares_column(label_type: str, history_type: str) -> bool:
     )
 
 
+def partitions_as_it_joins(label_type: str, history_type: str) -> bool:
+    """Whether the windowed timeline counts for a root row the events an
+    equality of two columns of these types matches. It joins the events to the
+    root on that equality and then puts the two columns in one, which it
+    partitions by. A string is compared with a number as a number, so '1' and
+    '01' match the events of one number and stay two values of the column:
+    each would get the events of both. A type that is not known is taken to
+    agree."""
+    label, history = base_type(label_type), base_type(history_type)
+    return not label or not history or label == history or "string" not in (label, history)
+
+
 class _Printer:
     """The spellings the builders share."""
 

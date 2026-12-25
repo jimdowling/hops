@@ -11,7 +11,7 @@ spelling depends on the engine.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +38,16 @@ def bare(name: str) -> str:
     `IdentifierError` for a name that is not letters, digits and underscores."""
     if not _BARE_NAME.fullmatch(name):
         raise IdentifierError(f"{name!r} cannot be printed without quotes")
+    return name
+
+
+def free_name(name: str, taken: Iterable[str]) -> str:
+    """`name`, followed by underscores until it is none of `taken`: a name the
+    generator makes up for a column beside columns of a table. Names are
+    compared without case, as the engines compare them."""
+    lower = {other.lower() for other in taken}
+    while name.lower() in lower:
+        name += "_"
     return name
 
 

@@ -12,11 +12,13 @@ import hops
 from hops import Feature, Filter, Logic, validate
 from hops.errors import (
     AggregateWithCollectError,
+    AmbiguousFeatureError,
     FeatureNotFoundError,
     FilterError,
     JoinKeyCountError,
     JoinKeyNotPrimaryKeyError,
     JoinKeyPartialPrimaryKeyError,
+    JoinKeyRepeatedError,
     JoinPrefixError,
     LiteralError,
     NoJoinKeysError,
@@ -399,6 +401,28 @@ class TestJoinKeys:
         with pytest.raises(JoinKeyCountError):
             resolve(orders.select(["total"]).join(customers.select(["tier"]), right_on=["user_id"]))
 
+    def test_a_column_of_the_joined_table_named_twice(self):
+        pairs = hops.Table.declare("shop", "pairs", {"a": "bigint", "b": "bigint"}, ["a", "b"])
+        q = pairs.select(["a"]).join(
+            customers.select(["tier"]), left_on=["a", "b"], right_on=["user_id", "user_id"]
+        )
+
+        with pytest.raises(JoinKeyRepeatedError, match="user_id"):
+            resolve(q)
+
+    def test_a_column_of_the_left_table_can_be_named_twice(self):
+        both = hops.Table.declare(
+            "shop", "both", {"x": "bigint", "y": "bigint", "v": "int"}, ["x", "y"]
+        )
+        q = orders.select(["total"]).join(
+            both.select(["v"]), left_on=["buyer", "buyer"], right_on=["x", "y"]
+        )
+
+        assert [(k.left.name, k.right.name) for k in resolve(q).root.joins[0].on] == [
+            ("buyer", "x"),
+            ("buyer", "y"),
+        ]
+
     def test_a_join_key_that_is_not_a_column(self):
         with pytest.raises(FeatureNotFoundError, match="join feature user_id in table: orders"):
             resolve(orders.select(["total"]).join(customers.select(["tier"]), on=["user_id"]))
@@ -618,6 +642,20 @@ class TestAggregate:
         )
         assert len(resolved.features) == 13
 
+    def test_a_single_feature_key_names_the_column_to_the_letter(self):
+        spaced = hops.Table.declare(
+            "shop",
+            "spaced",
+            {"id": "bigint", "ts": "datetime", "amount": "int", " amount": "int"},
+            ["id", "ts"],
+            event_time="ts",
+        )
+
+        spec = resolve(spaced.select([]).aggregate({" amount": ["sum"]})).root.aggregate
+
+        assert spec.outputs[0].columns == (ColumnRef(0, " amount", "int"),)
+        assert spec.outputs[0].name == " amount_sum"
+
     def test_the_event_time_is_never_an_output(self):
         q = tx.select(["user_id", "ts", "amount"]).aggregate({"amount": ["sum"]})
 
@@ -831,6 +869,37 @@ class TestFilters:
         with pytest.raises(FilterError, match="cannot compare two features"):
             resolve(tx.select(["amount"]).filter(tx.category.like(tx.category)))
 
+    def test_a_value_outside_the_range_of_the_column_itself(self):
+        # RonSQL refuses the statement of such a comparison, so the query is
+        # refused before one is made.
+        narrow = hops.Table.declare(
+            "shop",
+            "narrow",
+            {
+                "id": "bigint",
+                "ts": "datetime",
+                "amount": "tinyint",
+                "qty": "int unsigned",
+                "price": "decimal(10,2) unsigned",
+            },
+            ["id", "ts"],
+            event_time="ts",
+        )
+
+        def counted(condition):
+            return resolve(narrow.select([]).filter(condition).aggregate({"*": ["count"]}))
+
+        assert counted(narrow.amount == 127).root.filter.value == 127
+        assert counted(narrow.qty.isin([0, 2**32 - 1])).root.filter.values == (0, 2**32 - 1)
+        with pytest.raises(LiteralError, match="filter on narrow.amount: 200 is outside"):
+            counted(narrow.amount == 200)
+        with pytest.raises(LiteralError, match="filter on narrow.qty"):
+            counted(narrow.qty > -1)
+        with pytest.raises(LiteralError, match="filter on narrow.qty"):
+            counted(narrow.qty.isin([1, 2**32]))
+        with pytest.raises(LiteralError, match="filter on narrow.price"):
+            counted(narrow.price >= "-0.01")
+
     def test_a_value_that_does_not_fit_the_column(self):
         with pytest.raises(LiteralError, match="filter on transactions.fee"):
             resolve(tx.select(["amount"]).filter(tx.fee > "abc"))
@@ -872,6 +941,49 @@ class TestFilters:
         )
 
         assert resolve(q).root.filter.column == ColumnRef(1, "tier", "int")
+
+    def test_a_feature_taken_from_the_query_is_the_column_of_its_join(self):
+        q = (
+            labels.select(["is_fraud"])
+            .join(customers.select(["tier"]), on=["user_id"], prefix="a_")
+            .join(customers.select(["tier"]), on=["user_id"], prefix="b_")
+        )
+
+        assert resolve(q.filter(q["a_tier"] == 1)).root.filter.column == ColumnRef(1, "tier", "int")
+
+    def test_a_feature_taken_from_another_join_of_its_table_is_refused(self):
+        # The filter of the root reads a table of the first node that has it,
+        # which is not the join the feature was taken from.
+        q = (
+            labels.select(["is_fraud"])
+            .join(customers.select(["tier"]), on=["user_id"], prefix="a_")
+            .join(customers.select(["tier"]), on=["user_id"], prefix="b_")
+        )
+        q.filter(q["b_tier"] == 1)
+
+        with pytest.raises(AmbiguousFeatureError, match="on the query of that join"):
+            resolve(q)
+
+    def test_a_feature_taken_from_a_join_of_the_roots_own_table_is_refused(self):
+        q = (
+            tx.select(["amount"])
+            .aggregate({"amount": ["sum"]})
+            .join(tx.select(["fee"]), on=["user_id", "ts"], prefix="j_")
+        )
+        q.filter(q["j_fee"] > 0)
+
+        with pytest.raises(AmbiguousFeatureError, match="on the query of that join"):
+            resolve(q)
+
+    def test_the_filter_of_a_join_can_be_written_on_its_own_query(self):
+        second = customers.select(["tier"]).filter(customers.tier == 1)
+        q = (
+            labels.select(["is_fraud"])
+            .join(customers.select(["tier"]), on=["user_id"], prefix="a_")
+            .join(second, on=["user_id"], prefix="b_")
+        )
+
+        assert resolve(q).node(2).filter.column == ColumnRef(2, "tier", "int")
 
     def test_a_feature_without_a_table_is_found_by_name(self):
         q = (
@@ -1028,6 +1140,23 @@ class TestServingKeys:
             ServingKey("ts", 1, "timestamp", True, "transactions_1_", None),
         )
         assert keys[3].required_serving_key == "transactions_1_ts"
+
+    def test_the_free_name_is_not_one_that_is_taken_too(self):
+        accounts = hops.Table.declare(
+            "shop",
+            "accounts",
+            {"id": "bigint", "owners_1_id": "bigint", "owner_id": "bigint"},
+            ["id", "owners_1_id"],
+        )
+        owners = hops.Table.declare("shop", "owners", {"id": "bigint", "tier": "int"}, ["id"])
+        q = accounts.select(["owner_id"]).join(
+            owners.select(["tier"]), left_on=["owner_id"], right_on=["id"]
+        )
+
+        keys = resolve(q).serving_keys
+
+        assert [key.required_serving_key for key in keys] == ["id", "owners_1_id", "owners_1_2_id"]
+        assert keys[2] == ServingKey("id", 1, "bigint", True, "owners_1_2_", "owner_id")
 
     def test_the_prefix_of_the_join_frees_the_name(self):
         q = labels.select(["is_fraud"]).join(tx.select(["amount"]), on=["user_id"], prefix="t_")

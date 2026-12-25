@@ -21,23 +21,23 @@ from rest_standin import Standin, closed_port
 
 UTC = dt.timezone.utc
 
-# name, kind, bits, unsigned, precision, scale
+# name, kind, bits, unsigned, precision, scale, character set
 COLUMNS = [
-    ("id", "integer", 64, True, 0, 0),
-    ("tiny", "integer", 8, False, 0, 0),
-    ("n", "integer", 32, False, 0, 0),
-    ("ratio", "float", 0, False, 0, 0),
-    ("score", "double", 0, False, 0, 0),
-    ("price", "decimal", 0, False, 10, 2),
-    ("name", "string", 0, False, 0, 0),
-    ("raw", "binary", 0, False, 0, 0),
-    ("day", "date", 0, False, 0, 0),
-    ("at", "datetime", 0, False, 0, 6),
-    ("seen", "timestamp", 0, False, 0, 6),
-    ("ok", "boolean", 0, False, 0, 0),
-    ("nap", "time", 0, False, 0, 0),
-    ("yr", "year", 0, False, 0, 0),
-    ("flags", "bit", 0, False, 0, 0),
+    ("id", "integer", 64, True, 0, 0, ""),
+    ("tiny", "integer", 8, False, 0, 0, ""),
+    ("n", "integer", 32, False, 0, 0, ""),
+    ("ratio", "float", 0, False, 0, 0, ""),
+    ("score", "double", 0, False, 0, 0, ""),
+    ("price", "decimal", 0, False, 10, 2, ""),
+    ("name", "string", 0, False, 0, 0, ""),
+    ("raw", "binary", 0, False, 0, 0, ""),
+    ("day", "date", 0, False, 0, 0, ""),
+    ("at", "datetime", 0, False, 0, 6, ""),
+    ("seen", "timestamp", 0, False, 0, 6, ""),
+    ("ok", "boolean", 0, False, 0, 0, ""),
+    ("nap", "time", 0, False, 0, 0, ""),
+    ("yr", "year", 0, False, 0, 0, ""),
+    ("flags", "bit", 0, False, 0, 0, ""),
 ]
 TABLE = _native.Table("shop", "all", COLUMNS, ["id"])
 
@@ -151,12 +151,12 @@ def test_the_arrow_types_of_dataframes_go_into_the_columns_type(server):
             "name": "a",
             "at": "2026-01-02 03:04:05.123456",
             "day": "2026-01-02",
-            "price": "12",
+            "price": "12.00",
             "score": 1.0,
             "ok": 1,
             "raw": "YWI=",
         },
-        {"name": "b", "price": "13", "score": 2.0, "ok": 0, "raw": "Y2Q="},
+        {"name": "b", "price": "13.00", "score": 2.0, "ok": 0, "raw": "Y2Q="},
     ]
 
 
@@ -264,7 +264,7 @@ def test_a_batch_read_gives_arrow_types_and_nulls_for_a_missing_row(server):
 
 
 def test_a_batch_read_addresses_several_tables_in_one_request(server):
-    other = _native.Table("crm", "people", [("id", "integer", 32, False, 0, 0)], ["id"])
+    other = _native.Table("crm", "people", [("id", "integer", 32, False, 0, 0, "")], ["id"])
     server.found({"n": 1}, {"id": 9}, None)
     parts = [(TABLE, batch(id=[1]), ["n"]), (other, batch(id=[9, 8]), None)]
     assert server.client().read(parts) == [[{"n": 1}], [{"id": 9}, None]]
@@ -320,7 +320,7 @@ def test_a_ronsql_result_is_read_by_its_shape_or_by_the_types_given(server):
         "database": "shop",
         "outputFormat": "JSON",
     }
-    types = [("av", "decimal", 0, False, 14, 4), ("day", "date", 0, False, 0, 0)]
+    types = [("av", "decimal", 0, False, 14, 4, ""), ("day", "date", 0, False, 0, 0, "")]
     [row] = client.ronsql("shop", "select 1;", types)
     assert str(row["av"]) == "10.5000"
     assert row["day"] == dt.date(2026, 1, 2)
@@ -343,7 +343,7 @@ def test_an_empty_ronsql_result_has_the_columns_whose_types_were_given(server):
     server.reply('{"data":\n[]\n}\n')
     client = server.client()
     assert client.ronsql("shop", "select 1") == []
-    found = client.ronsql("shop", "select 1", [("n", "integer", 64, False, 0, 0)], arrow=True)
+    found = client.ronsql("shop", "select 1", [("n", "integer", 64, False, 0, 0, "")], arrow=True)
     assert (found.num_rows, found.schema.names) == (0, ["n"])
 
 
@@ -385,9 +385,9 @@ def test_an_append_is_addressed_by_the_key_it_is_given(server):
         "shop",
         "events",
         [
-            ("user_id", "integer", 32, False, 0, 0),
-            ("slot", "integer", 32, False, 0, 0),
-            ("payload", "string", 0, False, 0, 0),
+            ("user_id", "integer", 32, False, 0, 0, ""),
+            ("slot", "integer", 32, False, 0, 0, ""),
+            ("payload", "string", 0, False, 0, 0, ""),
         ],
         ["user_id", "slot"],
     )
@@ -507,4 +507,13 @@ def test_ctrl_c_interrupts_a_call_that_waits_for_its_reply(server):
 
 def test_a_column_of_a_kind_without_a_conversion_is_refused():
     with pytest.raises(ValueError, match="column 'shape': no conversion"):
-        _native.Table("shop", "t", [("shape", "geometry", 0, False, 0, 0)], ["shape"])
+        _native.Table("shop", "t", [("shape", "geometry", 0, False, 0, 0, "")], ["shape"])
+
+
+def test_a_login_is_not_sent_in_the_clear_to_another_machine():
+    url = "http://db.example:4406/0.1.0"
+    with pytest.raises(ValueError, match="TLS"):
+        _native.Client(url, "app", "secret", None, True, 5.0, 256)
+    _native.Client(url, None, None, None, True, 5.0, 256)
+    for local in ("localhost", "127.0.0.1", "[::1]"):
+        _native.Client(f"http://{local}:4406/0.1.0", "app", "secret", None, True, 5.0, 256)

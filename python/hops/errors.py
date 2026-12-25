@@ -38,7 +38,7 @@ class UnavailableError(RonDBError):
 
 
 class UnknownOutcomeError(RonDBError):
-    """A write was sent and no answer came back.
+    """A write was sent and no answer came back, or its answer cannot be read.
 
     The write may or may not have been applied. The client does not send it
     again: read the rows to find out.
@@ -106,6 +106,14 @@ class JoinKeyPartialPrimaryKeyError(QueryError):
     """The join keys leave out a primary key column of the right table."""
 
     code = "JOIN_ON_PARTIAL_PRIMARY_KEY"
+
+
+class JoinKeyConflictError(QueryError):
+    """A join gives `on` together with `left_on` or `right_on`."""
+
+
+class JoinKeyRepeatedError(QueryError):
+    """The join keys name one column of the joined table twice."""
 
 
 class OutputNameCollisionError(QueryError):
@@ -282,8 +290,9 @@ class MixedHistoryFilterError(PushdownShapeError):
 
 
 class FilterOnHistoryColumnsError(PushdownShapeError):
-    """The root's filter reads columns of a joined collect or aggregate, whose
-    rows are folded before that filter applies."""
+    """A filter written on one table's query reads columns of another table
+    that is collected or aggregated, whose rows are folded before that filter
+    applies."""
 
 
 class HistoryFilterForeignColumnsError(PushdownShapeError):
@@ -421,3 +430,9 @@ class EntryError(ValueError):
 
 class MissingFeaturesError(LookupError):
     """An online read without `allow_missing` found no row for some features."""
+
+
+class TransformationError(FeatureViewError):
+    """A transformation function is defined, attached to a feature view or
+    used in a way that cannot work: an input no read can give, statistics that
+    are not fitted, a result that is not what the function declares."""

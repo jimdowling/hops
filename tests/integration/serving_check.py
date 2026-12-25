@@ -24,10 +24,13 @@ least RonDB 26.10.2, and a database with these tables,
     CREATE TABLE visits_ci (
         visitor VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
         ts DATETIME(6) NOT NULL, pages INT, PRIMARY KEY (visitor, ts)) ENGINE=NDB;
+    CREATE TABLE visits_exact (
+        visitor VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        ts DATETIME(6) NOT NULL, pages INT, PRIMARY KEY (visitor, ts)) ENGINE=NDB;
 
 and a MySQL user with SELECT, INSERT and DELETE on them. It writes rows with keys from
-910000 on and the visitors `ann` and `Ann`, and deletes them when it ends. It is told where
-the server is by the environment:
+910000 on and the visitor `ann` in three spellings, and deletes them when it ends. It is
+told where the server is by the environment:
 
     HOPS_CHECK_HOST, HOPS_CHECK_PORT (4406 if unset), HOPS_CHECK_DATABASE
     HOPS_CHECK_CA_FILE       the certificate authority of the server, if it is a private one
@@ -130,6 +133,7 @@ VISITS = [
     {"visitor": "ann", "ts": ago(minutes=1), "pages": 3},
     {"visitor": "Ann", "ts": ago(minutes=2), "pages": 40},
     {"visitor": "ann", "ts": ago(minutes=3), "pages": 5},
+    {"visitor": "ann ", "ts": ago(minutes=4), "pages": 100},
 ]
 
 
@@ -150,25 +154,25 @@ def raised(error, call):
     raise AssertionError(f"no {error.__name__} was raised")
 
 
-def clear(table, column, low, high, text=False):
+def clear(table, column, low, high):
     """Deletes the rows this check wrote before: those whose `column` is in the range."""
-    if text:
-        within = {"op": "CMP", "column": column, "cond": "GE", "value": low}
-    else:
-        within = {
-            "op": "AND",
-            "args": [
-                {"op": "CMP", "column": column, "cond": "GE", "value": low},
-                {"op": "CMP", "column": column, "cond": "LE", "value": high},
-            ],
-        }
-    while True:
-        stored = table.scan(list(table.primary_key), filters=within, limit=1000)
-        if text:
-            stored = [row for row in stored if row[column] in (low, high)]
-        if not stored:
-            return
+    within = {
+        "op": "AND",
+        "args": [
+            {"op": "CMP", "column": column, "cond": "GE", "value": low},
+            {"op": "CMP", "column": column, "cond": "LE", "value": high},
+        ],
+    }
+    while stored := table.scan(list(table.primary_key), filters=within, limit=1000):
         table.delete(stored)
+
+
+def clear_visitors(table):
+    """Deletes the rows of the visitor this check writes, however it is spelled."""
+    stored = table.scan(list(table.primary_key), limit=1000)
+    written = [row for row in stored if row["visitor"].strip().lower() == "ann"]
+    if written:
+        table.delete(written)
 
 
 class Tables:
@@ -181,6 +185,7 @@ class Tables:
         self.tx = db.table("tx", event_time="ts")
         self.visits = db.table("visits", event_time="ts")
         self.visits_ci = db.table("visits_ci", event_time="ts")
+        self.visits_exact = db.table("visits_exact", event_time="ts")
 
     def clear(self):
         last = FIRST + 99999
@@ -190,8 +195,8 @@ class Tables:
         clear(self.regions, "region_id", FIRST, last)
         clear(self.countries, "country_id", FIRST, last)
         clear(self.tx, "account_id", FIRST, last)
-        clear(self.visits, "visitor", "Ann", "ann", text=True)
-        clear(self.visits_ci, "visitor", "Ann", "ann", text=True)
+        for visits in (self.visits, self.visits_ci, self.visits_exact):
+            clear_visitors(visits)
 
     def write(self):
         self.accounts.insert(ACCOUNTS + BULK_ACCOUNTS)
@@ -200,8 +205,8 @@ class Tables:
         self.regions.insert(REGIONS)
         self.countries.insert(COUNTRIES)
         self.tx.insert(TX + BULK_TX)
-        self.visits.insert(VISITS)
-        self.visits_ci.insert(VISITS)
+        for visits in (self.visits, self.visits_ci, self.visits_exact):
+            visits.insert(VISITS)
 
 
 AGGREGATES = {
@@ -392,17 +397,23 @@ def scans(db, t, fv):
 
 def string_keys(db, t):
     """A string key is grouped in one statement only under a collation that tells every
-    value apart; the rows of `ann` and `Ann` are otherwise counted as the server compares
-    them, entity by entity."""
-    entries = [{"visitor": "ann"}, {"visitor": "Ann"}, {"visitor": "bob"}]
-    counts = {}
-    for table in (t.visits, t.visits_ci):
+    key apart: `utf8mb4_0900_bin`. Under `utf8mb4_bin` the server takes `ann` and `ann `
+    for one visitor, under `utf8mb4_0900_ai_ci` `ann` and `Ann`; such keys are read
+    entity by entity, and each gets what the server counts for it."""
+    entries = [{"visitor": name} for name in ("ann", "Ann", "ann ", "bob")]
+    wanted = {
+        "visits": (False, [[3, 108], [1, 40], [3, 108], [0, None]]),
+        "visits_ci": (False, [[3, 48], [3, 48], [1, 100], [0, None]]),
+        "visits_exact": (True, [[2, 8], [1, 40], [1, 100], [0, None]]),
+    }
+    for table in (t.visits, t.visits_ci, t.visits_exact):
         query = table.select([]).aggregate({"*": ["count"], "pages": ["sum"]})
-        fv = hops.FeatureView(table.name, 1, query, connection=db)
+        fv = db.create_feature_view(table.name, 1, query)
         [aggregate] = fv._vector_plan().reads
-        counts[table.name] = (aggregate.grouped is not None, fv.get_feature_vectors(entries))
-    assert counts["visits"] == (True, [[2, 8], [1, 40], [0, None]]), counts
-    assert counts["visits_ci"] == (False, [[3, 48], [3, 48], [0, None]]), counts
+        found = (aggregate.grouped is not None, fv.get_feature_vectors(entries))
+        assert found == wanted[table.name], (table.name, found)
+        alone = [fv.get_feature_vector(entry) for entry in entries]
+        assert alone == wanted[table.name][1], (table.name, alone)
 
 
 def filters(db, t):

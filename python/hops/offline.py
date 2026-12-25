@@ -47,10 +47,9 @@ def _duckdb():
 
 def _text(value: str) -> str:
     """A value as a string literal of a DuckDB statement that takes no
-    parameters, such as ATTACH."""
-    if not isinstance(value, str) or any(char < " " or char == "\x7f" for char in value):
-        raise ValueError(f"{value!r} cannot be part of a statement")
-    return "'" + value.replace("'", "''") + "'"
+    parameters, such as ATTACH. Raises `hops.errors.LiteralError` for what the
+    literals of a query refuse too."""
+    return DUCKDB.literal(value, "string")
 
 
 class Offline:
@@ -99,7 +98,20 @@ class Offline:
 
     def naming(self, tables: Iterable[Table]) -> Naming:
         """The relations of `tables` as they are now, for `hops.sql.offline.generate`."""
-        return PlainNaming({(table.database, table.name): self.relation(table) for table in tables})
+        return PlainNaming(self._lookup(tables))
+
+    def _lookup(self, tables: Iterable[Table]) -> dict[TableKey, Relation]:
+        """The relation of each table, looked up once. Tables of RonDB that
+        are read from one offline table share what was looked up for the
+        first of them, so that a statement reads it at one snapshot."""
+        relations: dict[TableKey, Relation] = {}
+        looked_up: dict[tuple[str, ...], Relation] = {}
+        for table in tables:
+            key = (table.database, table.name)
+            if key not in relations:
+                relation = self.relation(table)
+                relations[key] = looked_up.setdefault(relation.parts, relation)
+        return relations
 
     def execute(self, statement: str) -> pa.Table:
         return self.connection.sql(statement).to_arrow_table()
@@ -117,10 +129,7 @@ class Offline:
         `hops.sql.offline.generate`. Every table is read at the snapshot it has
         when the read starts, also where the statement reads it more than
         once; `snapshots` gives them afterwards."""
-        relations = {
-            (node.table.database, node.table.name): self.relation(node.table)
-            for node in query.nodes
-        }
+        relations = self._lookup(node.table for node in query.nodes)
         statement = generate(
             query,
             self.dialect,
@@ -271,7 +280,9 @@ class CatalogOffline(Offline):
                 f"table {table.database}.{table.name} has no offline copy at "
                 f"{'.'.join(parts[1:])}: {err}"
             ) from err
-        return Relation(parts, self._modes[key], int(newest[0][0]) if newest else None)
+        if not newest:
+            return Relation(parts, self._modes[key], empty=True)
+        return Relation(parts, self._modes[key], int(newest[0][0]))
 
 
 class TableOffline(Offline):

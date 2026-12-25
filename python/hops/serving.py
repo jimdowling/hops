@@ -63,7 +63,7 @@ Key = tuple[Any, ...]
 # every read of the process. A request was measured at about a millisecond,
 # nearly all of it waiting for the server. Sent one after the other, the six
 # requests of one vector took 7.5 ms and a batch with a collect over 200
-# entities 223 ms; sent at once, 4 ms and 60 to 90 ms.
+# entities 223 ms; sent at once, 4 ms and 30 to 50 ms.
 #
 # One less than the idle connections the client keeps open (MAX_IDLE in
 # src/python.rs), since the calling thread sends as well: a request beyond
@@ -76,8 +76,10 @@ _pool_lock = threading.Lock()
 
 
 def _forget_pool() -> None:
-    global _pool
+    global _pool, _pool_lock
     _pool = None
+    # The lock is copied as it was: held for good, if a thread held it at the fork.
+    _pool_lock = threading.Lock()
 
 
 # The threads of a pool do not exist in a forked child. Windows has no fork.
@@ -274,7 +276,7 @@ class _Deadline:
 
         Raises `UnavailableError`, the error of a request without an answer,
         saying that the read ran out of time, when the time is up before the
-        request starts or while it waits.
+        request starts, while it waits, or when its answer comes.
         """
         if self._end is None:
             return send(None)
@@ -282,11 +284,16 @@ class _Deadline:
         if left <= 0:
             raise self._expired()
         try:
-            return send(left)
+            answer = send(left)
         except errors.UnavailableError as error:
             if time.monotonic() < self._end:
                 raise
             raise self._expired() from error
+        # A request can take longer than it was given: a read by key of more
+        # bytes than one request holds is two, each with the same time.
+        if time.monotonic() > self._end:
+            raise self._expired()
+        return answer
 
     def _expired(self) -> errors.UnavailableError:
         return errors.UnavailableError(
@@ -411,9 +418,10 @@ class ServingPlan:
         of an entity without rows is a count of 0 and None otherwise, and a
         collect an empty list; neither is missing.
 
-        `timeout`, in seconds, bounds the call: each request gets the time that
-        is left, and `UnavailableError` is raised when none is or a request
-        gets no answer in it. Without it each request has the timeout of the
+        `timeout`, in seconds, bounds the requests of the call: each gets the
+        time that is left, and `UnavailableError` is raised when none is or a
+        request is not answered in it. A call that sends nothing does not run
+        out of time. Without it each request has the timeout of the
         connection.
         """
         deadline = _Deadline(timeout)
@@ -453,14 +461,16 @@ class ServingPlan:
         found = self._fetch(connection, dict(enumerate(keys)), now, deadline, bool(later))
         if later:
             root_rows = found[0]
+            second = {}
             for index, deferred in later.items():
+                # A key is read once in a read: what the first round found or
+                # missed for it stands for every entry that has it.
+                asked = {key for key in keys[index] if key is not None}
                 for at in deferred:
                     row = root_rows.get(keys[0][at])
                     if row is not None:
                         keys[index][at] = _key(self.reads[index].keys, given[at], row)
-            second = {
-                index: [keys[index][at] for at in deferred] for index, deferred in later.items()
-            }
+                second[index] = [keys[index][at] for at in deferred if keys[index][at] not in asked]
             for index, results in self._fetch(connection, second, now, deadline, False).items():
                 found[index].update(results)
 
@@ -550,9 +560,11 @@ def compile_plan(
     Raises an `UnservableError` when the features cannot be read online: a
     filter on a collected or aggregated table that its statement cannot hold, a
     collect on a table without an ordered index on its entity key and order
-    column, joins under a joined table that mix inner and left, cover part of
-    a primary key or cross databases, a key of a type without a literal in a
-    statement, or a table whose keys are not serving keys.
+    column or ordered by a string that is not compared by code point, a TEXT,
+    BLOB or BIT column in a statement, joins under a joined table that mix
+    inner and left, cover part of a primary key or cross databases, a key of a
+    type without a literal in a statement, or a table whose keys are not
+    serving keys.
     """
     served = {feature.name for feature in features}
     label_names = set(labels)
@@ -641,14 +653,30 @@ def _key_sources(
 
 
 def _exact_groups(column_type: ColumnType) -> bool:
-    """Whether a statement that groups by a column of this type keeps apart
-    the values that are told apart when its rows are matched to the entries:
-    not so for a string under a collation that ignores case or accents, which
-    is also assumed of a collation that is not known."""
+    """Whether the rows of a statement that groups by a column of this type
+    can be matched to the entries by the value of the column.
+
+    Not for a FLOAT, which RonSQL prints with six digits: two keys can print
+    alike. Not for a string unless its collation tells apart every two strings
+    that differ: one that ignores case or accents groups such keys into one
+    row, and so does one that pads with spaces (every collation but the
+    `_0900_` ones, `utf8mb4_bin` included) for keys that differ in spaces at
+    the end. A collation that is not known is taken for one of those.
+    """
+    if column_type.kind == "float":
+        return False
     if column_type.kind not in ("string", "text"):
         return True
-    collation = column_type.collation.lower()
-    return collation == "binary" or collation.endswith(("_bin", "_cs"))
+    return column_type.collation.lower().endswith("_0900_bin")
+
+
+def _client_order(column_type: ColumnType) -> bool:
+    """Whether sorting the values of a column of this type here gives the
+    order of the column's index: not for a string unless it is compared by its
+    code points, which a `_bin` collation does."""
+    if column_type.kind not in ("string", "text"):
+        return True
+    return column_type.collation.lower().endswith("_bin")
 
 
 def _history_read(
@@ -666,6 +694,15 @@ def _history_read(
                 f"table {table.name} has no ordered index on ({', '.join(index)}), which the "
                 "collect needs to find the most recent rows of an entity"
             )
+        if not _client_order(table.schema.column(spec.order_by.name).type):
+            # The server takes the most recent rows by the collation of the
+            # column and gives them in no order; sorted here they would come
+            # in another order, and the offline engines pick other rows.
+            raise errors.UnservableError(
+                f"the collect on table {table.name} orders by the string column "
+                f"{spec.order_by.name}, whose collation does not order by code point; order "
+                "by a number or a time, or give the column a _bin collation"
+            )
         [feature] = [output.name for output in own if output.kind == COLLECT]
         return CollectRead(
             node.id,
@@ -680,7 +717,10 @@ def _history_read(
         )
     grouped = None
     if len(keys) == 1 and _exact_groups(table.schema.column(keys[0].column).type):
-        grouped = (ronsql.aggregate_statement(node, grouped=True),)
+        try:
+            grouped = (ronsql.aggregate_statement(node, grouped=True),)
+        except errors.GroupedStatementError:
+            grouped = None
     outputs = tuple(
         (
             output.name,

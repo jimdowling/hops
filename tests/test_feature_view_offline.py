@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 import pytest
 
 from hops import FeatureView
-from hops.offline import TableOffline
+from hops.offline import Offline, TableOffline
 from offline_cases import append_table, change, current_rows, mirror_table, table
 
 BASE = datetime(2026, 1, 1)
@@ -359,6 +359,48 @@ class TestSplits:
         )
 
         assert [part.to_pylist() for part in first] == [part.to_pylist() for part in again]
+
+    def test_a_seed_gives_the_same_parts_when_only_collected_values_differ(self):
+        events = table(
+            "shop",
+            "events",
+            {"user_id": "bigint", "ts": "datetime(6)", "v": "int"},
+            ["user_id", "ts"],
+            event_time="ts",
+        )
+        plain = FeatureView("recent", 1, events.select(["v"]).collect(1))
+        tied = FeatureView(
+            "recent",
+            1,
+            cases.select(["reviewer"]).join(events.select(["v"]).collect(1), on=["user_id"]),
+        )
+        item = pa.struct([("ts", pa.timestamp("us")), ("v", pa.int32())])
+        collected = [[{"ts": hour(n), "v": n}] for n in range(8)]
+
+        class Rows(Offline):
+            """Gives the rows of a read in the order it was made with."""
+
+            def __init__(self, order, **more):
+                super().__init__()
+                columns = {
+                    "events_collect": pa.array([collected[n] for n in order], pa.list_(item))
+                }
+                self.rows = pa.table({**more, **columns})
+
+            def read(self, query, **options):
+                return self.rows
+
+        for fv, more in ((plain, {}), (tied, {"reviewer": ["r0"] * 8})):
+            parts = [
+                fv.train_test_split(0.5, offline=Rows(order, **more), seed=7, return_type="arrow")
+                for order in (range(8), reversed(range(8)), [3, 0, 7, 5, 1, 6, 2, 4])
+            ]
+
+            assert parts[0][0].num_rows == parts[0][1].num_rows == 4
+            for other in parts[1:]:
+                assert [part.to_pylist() for part in other[:2]] == [
+                    part.to_pylist() for part in parts[0][:2]
+                ]
 
     @pytest.mark.parametrize("size", [0, 1, 1.5, -0.1, True, "half"])
     def test_a_size_is_a_share(self, size):

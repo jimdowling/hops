@@ -294,6 +294,26 @@ class TestFit:
         assert result.column("x").to_pylist() == [0.5, 1.5]
         assert result.column("c").to_pylist() == [-0.5, 0.5]
 
+    @pytest.mark.filterwarnings("ignore:.*is a column of the data and an output of")
+    def test_statistics_of_a_name_before_and_after_it_is_replaced_are_refused(self):
+        """Statistics are kept by name: the mean of x cannot be 2 for the
+        function that replaces x and 0 for the one that reads the result."""
+        with pytest.raises(TransformationError, match="read the statistics of 'x'") as error:
+            Transformations(
+                XW,
+                transformation_functions=[centred("x").alias("x"), centred("x").alias("c")],
+            )
+        assert "alias()" in str(error.value)
+        # One of them alone, or both of the replaced column, are served.
+        functions = Transformations(
+            XW,
+            transformation_functions=[
+                centred("x").alias("x"),
+                inc("x").alias("a"),
+            ],
+        )
+        assert functions.fit(TRAIN)["x"]["mean"] == 2.0
+
     def test_statistics_in_two_stages(self):
         @udf(float, mode="python")
         def scaled(value, statistics=OF_VALUE):

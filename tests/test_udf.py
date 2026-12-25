@@ -200,7 +200,7 @@ class TestArguments:
     def test_one_argument_with_statistics(self):
         # The form the documentation shows: the object is made in the signature.
         @udf(int)
-        def one(arg1, statistics=TransformationStatistics("arg1")):  # noqa: B008
+        def one(arg1, statistics=TransformationStatistics("arg1")):
             return arg1
 
         assert one.arguments == ("arg1",)
@@ -623,6 +623,36 @@ class TestSource:
 
         assert module.plus.source == "def plus(value):\n    return value + 1\n"
 
+    def test_a_name_that_was_bound_again_is_imported_as_it_is_bound(self, tmp_path, forget_modules):
+        text = (
+            "import math\n"
+            "from math import floor as round_value\n"
+            "from math import floor as shown\n"
+            "from hops import udf\n"
+            "\n"
+            "round_value = math.ceil\n"
+            "shown = lambda x: 3\n"
+            "\n"
+            "\n"
+            "@udf(int, mode='python')\n"
+            "def rounded(x):\n"
+            "    return round_value(x)\n"
+            "\n"
+            "\n"
+            "@udf(int, mode='python')\n"
+            "def fixed(x):\n"
+            "    return shown(x)\n"
+        )
+        module = module_from(tmp_path, "rebinding_udfs", text)
+
+        loaded = Udf.from_dict(module.rounded.to_dict())
+
+        assert module.rounded.execute(1.25) == loaded.execute(1.25) == 2
+        assert module.rounded.source.startswith("from math import ceil as round_value\n")
+        # What the name holds now is nothing a module gives.
+        with pytest.raises(TransformationError, match=r"fixed uses \['shown'\] of the module"):
+            _ = module.fixed.source
+
     def test_a_relative_import_is_written_out(self, tmp_path, forget_modules):
         module_from(
             tmp_path,
@@ -747,12 +777,30 @@ class TestStoredFunction:
         assert loaded.output_names is None
         assert loaded.source == stored["sourceCode"]
 
-    def test_the_stored_source_is_executed(self):
+    def test_the_imports_of_the_stored_source_are_executed(self):
         stored = Udf.from_dict(log_amount.to_dict()).to_dict()
-        stored["sourceCode"] = "raise RuntimeError('executed')\n" + stored["sourceCode"]
+        stored["sourceCode"] = "import a_module_that_is_not_there\n" + stored["sourceCode"]
 
-        with pytest.raises(RuntimeError, match="executed"):
+        with pytest.raises(ModuleNotFoundError, match="a_module_that_is_not_there"):
             Udf.from_dict(stored)
+
+    @pytest.mark.parametrize(
+        "more",
+        [
+            "raise RuntimeError('executed')\n",
+            "LIMIT = 3\n",
+            "print('executed')\n",
+            "def helper(amount):\n    return amount\n",
+            "def log_amount(amount):\n    return amount\n",
+            "class Scale:\n    factor = 2\n",
+        ],
+    )
+    def test_a_stored_source_holds_imports_and_one_definition_only(self, more):
+        stored = log_amount.to_dict()
+
+        for source in (more + stored["sourceCode"], stored["sourceCode"] + more):
+            with pytest.raises(TransformationError, match="only import statements and"):
+                Udf.from_dict({**stored, "sourceCode": source})
 
     @pytest.mark.parametrize(
         ("change", "message"),

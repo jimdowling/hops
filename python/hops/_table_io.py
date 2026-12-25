@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
-from hops.errors import RonDBError
+from hops.errors import RonDBError, UnavailableError
 
 if TYPE_CHECKING:
     from hops.schema import ColumnType, TableSchema
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 RETURN_TYPES = ("rows", "arrow", "pandas", "polars")
 
 
-def column_spec(name: str, column_type: ColumnType) -> tuple[str, str, int, bool, int, int]:
+def column_spec(name: str, column_type: ColumnType) -> tuple[str, str, int, bool, int, int, str]:
     """A column as the native core takes it."""
     return (
         name,
@@ -40,6 +40,7 @@ def column_spec(name: str, column_type: ColumnType) -> tuple[str, str, int, bool
         column_type.unsigned,
         column_type.precision,
         column_type.scale,
+        column_type.charset,
     )
 
 
@@ -54,6 +55,12 @@ class TableIO:
     delete, the error's `failed` lists the position and status of each such row. A row that
     exists in an insert fails its request as a whole, with an empty `failed`. A row that
     cannot be sent raises ValueError before anything is sent.
+
+    UnavailableError means that nothing of the call was written. When the server cannot be
+    reached or turns a request away after earlier requests of the call were written, the
+    error is a plain RonDBError that says how many rows went before: sending the whole call
+    again would write those twice. UnknownOutcomeError is also raised for a reply to a write
+    that does not say what became of each row.
     """
 
     def insert(self, rows: Any) -> int:
@@ -96,7 +103,7 @@ class TableIO:
         """Deletes the rows with the given primary keys and returns how many were sent. Raises
         NotFoundError if one does not exist. Columns other than the key's are ignored."""
         client, handle = self._io()
-        batches, _ = _arrow(keys, self._schema)
+        batches, _ = _arrow(keys, self._schema, only=self.primary_key)
         return _each(batches, lambda batch: client.delete(handle, batch))
 
     def get(self, key: Mapping[str, Any], columns: Sequence[str] | None = None) -> dict | None:
@@ -107,7 +114,7 @@ class TableIO:
         if not isinstance(key, Mapping):
             raise TypeError("a key is a dict of the primary key columns")
         client, handle = self._io()
-        batches, _ = _arrow(key, self._schema)
+        batches, _ = _arrow(key, self._schema, only=self.primary_key)
         return client.get(handle, batches[0], _names(columns))
 
     def get_many(
@@ -116,10 +123,11 @@ class TableIO:
         """Reads rows by their primary keys, in one request per `batch_size` keys.
 
         Returns one entry per key, in order: as `rows` a list with the row or None, otherwise
-        an Arrow table or a DataFrame in which a key without a row is a row of nulls."""
+        an Arrow table or a DataFrame in which a key without a row is a row of nulls. A pandas
+        DataFrame has integer columns of pandas' nullable types, such as `Int64`."""
         _check(return_type)
         client, handle = self._io()
-        batches, _ = _arrow(keys, self._schema)
+        batches, _ = _arrow(keys, self._schema, only=self.primary_key)
         if not batches:
             key = list(self.primary_key)
             batches = [pa.RecordBatch.from_arrays([pa.nulls(0)] * len(key), names=key)]
@@ -212,16 +220,26 @@ def _check(return_type: str) -> None:
 def _names(columns: Sequence[str] | None) -> list[str] | None:
     if isinstance(columns, str):
         raise TypeError("columns is a list of column names, not one name")
-    return None if columns is None else list(columns)
+    if columns is None:
+        return None
+    names = list(columns)
+    for name in names:
+        if names.count(name) > 1:
+            raise ValueError(f"column {name!r} is named twice among the columns to read")
+    return names
 
 
 def _arrow(
-    rows: Any, schema: TableSchema, refuse_none: bool = False
+    rows: Any,
+    schema: TableSchema,
+    refuse_none: bool = False,
+    only: Sequence[str] | None = None,
 ) -> tuple[list[pa.RecordBatch], bool]:
     """Rows in any accepted form as record batches, and whether they were given as dicts.
 
     A frame or an Arrow table keeps its types. The values of dicts get the Arrow type of their
-    column in `schema`. With `refuse_none`, a None in a dict row raises ValueError."""
+    column in `schema`. With `refuse_none`, a None in a dict row raises ValueError. With
+    `only`, what dicts hold for other columns is not looked at."""
     if isinstance(rows, pa.RecordBatch):
         return [rows], False
     if isinstance(rows, pa.Table):
@@ -239,6 +257,8 @@ def _arrow(
                 "Table or RecordBatch"
             )
         for name, value in row.items():
+            if only is not None and name not in only:
+                continue
             if refuse_none and value is None:
                 raise ValueError(
                     f"row {position}, column {name!r} is None: the REST server cannot write "
@@ -327,6 +347,14 @@ def _each(batches: list[pa.RecordBatch], send: Callable[[pa.RecordBatch], int]) 
             sent += send(batch)
         except RonDBError as error:
             error.failed = [(sent + position, status) for position, status in error.failed]
+            if sent and type(error) is UnavailableError:
+                # UnavailableError says that trying again is safe, which it is not for a call
+                # of which rows are written.
+                raise RonDBError(
+                    error.status,
+                    f"{error.message} (the {sent} rows of the batches before it were sent and "
+                    "answered)",
+                ) from error
             raise
     return sent
 
@@ -336,7 +364,21 @@ def _returned(batches: list[pa.RecordBatch], return_type: str) -> Any:
     if return_type == "arrow":
         return table
     if return_type == "pandas":
-        return table.to_pandas()
+        import pandas
+
+        # pandas' own integer columns have no place for a missing value and become floats
+        # beside one, which do not hold every 64-bit integer.
+        nullable = {
+            pa.int8(): pandas.Int8Dtype(),
+            pa.int16(): pandas.Int16Dtype(),
+            pa.int32(): pandas.Int32Dtype(),
+            pa.int64(): pandas.Int64Dtype(),
+            pa.uint8(): pandas.UInt8Dtype(),
+            pa.uint16(): pandas.UInt16Dtype(),
+            pa.uint32(): pandas.UInt32Dtype(),
+            pa.uint64(): pandas.UInt64Dtype(),
+        }
+        return table.to_pandas(types_mapper=nullable.get)
     import polars
 
     return polars.from_arrow(table)

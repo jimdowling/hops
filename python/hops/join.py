@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from hops.errors import JoinPrefixError, UnsupportedJoinTypeError
+from hops.errors import JoinKeyConflictError, JoinPrefixError, UnsupportedJoinTypeError
 from hops.feature import Feature
 
 if TYPE_CHECKING:
@@ -58,8 +58,9 @@ class Join:
     key columns the two tables share. Whether the names exist is checked when
     the query is resolved.
 
-    Raises `UnsupportedJoinTypeError` for a type other than inner and left, and
-    `JoinPrefixError` for a prefix that is not a valid start of a name.
+    Raises `UnsupportedJoinTypeError` for a type other than inner and left,
+    `JoinPrefixError` for a prefix that is not a valid start of a name, and
+    `JoinKeyConflictError` for `on` together with `left_on` or `right_on`.
     """
 
     INNER = "INNER"
@@ -83,6 +84,11 @@ class Join:
         self._on = _names(on)
         self._left_on = _names(left_on)
         self._right_on = _names(right_on)
+        if self._on and (self._left_on or self._right_on):
+            # The backend takes `on` and drops the other two without a word.
+            raise JoinKeyConflictError(
+                "give the join keys with on, or with left_on and right_on, not both"
+            )
         self._join_type = join_type
         self._prefix = check_prefix(prefix)
 

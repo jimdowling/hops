@@ -9,7 +9,7 @@ and turns it into the tree the SQL generators print.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -144,8 +144,9 @@ class Query:
         the prefix `<table>_`.
 
         A joined query can have joins of its own. Raises
-        `UnsupportedJoinTypeError` and `JoinPrefixError` as `Join` does, and
-        ValueError when the join would make the query contain itself.
+        `UnsupportedJoinTypeError`, `JoinPrefixError` and `JoinKeyConflictError`
+        as `Join` does, and ValueError when the join would make the query
+        contain itself.
         """
         if not isinstance(sub_query, Query):
             raise TypeError(f"join() takes a Query, got {type(sub_query).__name__}")
@@ -280,11 +281,11 @@ class Query:
                             f"'{feature_name}'; allowed: {', '.join(self._AGGREGATE_FUNCTIONS)}"
                         )
             # "a,b" and "a, b" name the same features, so their functions merge.
-            key = (
-                feature_name
-                if feature_name == "*"
-                else ",".join(part.strip() for part in feature_name.split(","))
-            )
+            # The name of one feature is kept to the letter: a column name can
+            # start with a space.
+            key = feature_name
+            if "," in feature_name:
+                key = ",".join(part.strip() for part in feature_name.split(","))
             kept = merged.setdefault(key, [])
             for fn in fns:
                 if fn not in kept:
@@ -314,15 +315,21 @@ class Query:
         feature is listed under its name and, when its join has a prefix, also
         under the prefixed name."""
         lookup: FeatureLookup = {}
-        for feature in self._left_features:
-            lookup.setdefault(feature.name, []).append((feature, None, self._table))
-        for join in self._all_joins():
-            for feature in join.query._left_features:
-                entry = (feature, join.prefix, join.query._table)
+        for features, prefix, table, _ in self._selections():
+            for feature in features:
+                entry = (feature, prefix, table)
                 lookup.setdefault(feature.name, []).append(entry)
-                if join.prefix:
-                    lookup.setdefault(join.prefix + feature.name, []).append(entry)
+                if prefix:
+                    lookup.setdefault(prefix + feature.name, []).append(entry)
         return lookup
+
+    def _selections(self) -> Iterator[tuple[list[Feature], str | None, Table, Query | Join]]:
+        """The selected features of this query and of every join below it,
+        each with the prefix of its join, its table, and the query (for this
+        one) or the join they are of."""
+        yield self._left_features, None, self._table, self
+        for join in self._all_joins():
+            yield join.query._left_features, join.prefix, join.query._table, join
 
     def _all_joins(self) -> list[Join]:
         joins = []
@@ -354,8 +361,17 @@ class Query:
     def get_feature(self, feature_name: str) -> Feature:
         """A selected feature by its name, or by its prefixed name when its
         join has a prefix. Raises `FeatureNotFoundError`, and
-        `AmbiguousFeatureError` when several tables have the name."""
-        return self._get_feature_by_name(feature_name)[0]
+        `AmbiguousFeatureError` when several tables have the name.
+
+        The feature remembers the join it was taken from. A filter binds a
+        feature by its table, which is one join only when the table occurs
+        once; resolving refuses a filter that would read another occurrence
+        than the one the feature was taken from."""
+        feature, prefix, _ = self._get_feature_by_name(feature_name)
+        for features, of_prefix, _, occurrence in self._selections():
+            if of_prefix == prefix and any(feature is selected for selected in features):
+                return feature._at(occurrence)
+        return feature
 
     def __getitem__(self, name: str) -> Feature:
         if not isinstance(name, str):

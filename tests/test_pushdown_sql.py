@@ -16,6 +16,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 
+from hops.errors import FilterOnHistoryColumnsError, OutputNameCollisionError
 from hops.resolve import resolve
 from hops.sql.naming import APPEND, PlainNaming, Relation
 from hops.sql.offline import generate
@@ -597,3 +598,125 @@ class TestExecuted:
         result = run(con, tx.select(["user_id"]).aggregate({"*": ["count"]}).limit(2))
 
         assert result.num_rows == 2
+
+    def test_a_collected_column_named_like_the_rank(self, con):
+        ranked = table(
+            "shop",
+            "ranked",
+            {"user_id": "bigint", "ts": "datetime(6)", "hopsworks_collect_rank": "int"},
+            ["user_id", "ts"],
+            event_time="ts",
+        )
+        con.register(
+            "ranked",
+            mirror_table(
+                {
+                    "user_id": pa.int64(),
+                    "ts": pa.timestamp("us"),
+                    "hopsworks_collect_rank": pa.int32(),
+                },
+                [
+                    {"user_id": 1, "ts": at(hours), "hopsworks_collect_rank": 10 * hours}
+                    for hours in (3, 2, 1)
+                ],
+            ),
+        )
+        naming = PlainNaming({("shop", "ranked"): ("ranked",)})
+        statement = generate(
+            resolve(ranked.select(["hopsworks_collect_rank"]).collect(2)), "duckdb", naming
+        )
+
+        assert "AS hopsworks_collect_rank_\n" in statement
+        assert con.sql(statement).fetchall() == [
+            (
+                [
+                    {"ts": at(1), "hopsworks_collect_rank": 10},
+                    {"ts": at(2), "hopsworks_collect_rank": 20},
+                ],
+            )
+        ]
+
+
+class TestRefused:
+    def test_an_output_with_the_name_of_a_key_column(self):
+        # The derived table would give two columns of one name, and DuckDB
+        # reads the key where the count was asked for.
+        counted = table(
+            "shop",
+            "counted",
+            {"count": "bigint", "ts": "datetime(6)", "v": "int"},
+            ["count", "ts"],
+            event_time="ts",
+        )
+        collected = table(
+            "shop",
+            "collected",
+            {"Collected_Collect": "bigint", "ts": "datetime(6)", "v": "int"},
+            ["Collected_Collect", "ts"],
+            event_time="ts",
+        )
+
+        for query, output in (
+            (counted.select(["ts"]).aggregate({"*": ["count"]}), "count"),
+            (collected.select(["v"]).collect(2), "collected_collect"),
+        ):
+            with pytest.raises(OutputNameCollisionError, match=f"gives '{output}', which is also"):
+                generate(resolve(query), "duckdb", HOPSWORKS)
+        generate(resolve(counted.select(["v"]).aggregate({"v": ["sum"]})), "duckdb", HOPSWORKS)
+
+    def test_an_output_with_the_name_of_the_event_time_under_a_point_in_time_join(self):
+        # Its relation gives the event time there, which the join compares.
+        timed = table(
+            "shop",
+            "timed",
+            {"user_id": "bigint", "count": "datetime(6)", "v": "int"},
+            ["user_id", "count"],
+            event_time="count",
+        )
+        cases = table(
+            "shop",
+            "cases",
+            {"case_id": "bigint", "user_id": "bigint", "ts": "datetime(6)"},
+            ["case_id"],
+            event_time="ts",
+        )
+        aggregate = timed.select(["v"]).aggregate({"*": ["count"], "v": ["sum"]})
+
+        generate(resolve(timed.select([]).aggregate({"*": ["count"]})), "duckdb", HOPSWORKS)
+        with pytest.raises(OutputNameCollisionError, match="gives 'count'"):
+            generate(
+                resolve(cases.select(["case_id"]).join(aggregate, on=["user_id"])),
+                "duckdb",
+                HOPSWORKS,
+            )
+
+    def test_a_filter_of_another_table_on_the_columns_of_a_collect_or_an_aggregate(self):
+        # Validation refuses it in the filter of the root; here it is written
+        # on the query of a table joined beside the aggregate.
+        others = table("shop", "others", {"user_id": "bigint", "x": "int"}, ["user_id"])
+        for history in (
+            tx.select(["fee"]).aggregate({"fee": ["sum"]}),
+            tx.select(["fee"]).collect(2),
+        ):
+            query = (
+                users.select(["tier"])
+                .join(history, on=["user_id"])
+                .join(others.select(["x"]).filter(tx.fee > 0), on=["user_id"])
+            )
+
+            with pytest.raises(
+                FilterOnHistoryColumnsError,
+                match="filter of table others references columns of the collect/aggregate table "
+                "transactions",
+            ):
+                generate(resolve(query), "spark", HOPSWORKS, now=NOW)
+
+    def test_a_filter_on_the_columns_of_a_collected_root(self):
+        query = (
+            tx.select(["user_id", "fee"])
+            .collect(2)
+            .join(users.select(["tier"]).filter(tx.fee > 0), on=["user_id"])
+        )
+
+        with pytest.raises(FilterOnHistoryColumnsError, match="filter of table users"):
+            generate(resolve(query), "duckdb", HOPSWORKS, now=NOW)

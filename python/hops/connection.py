@@ -146,8 +146,9 @@ class Connection:
 
         Without `schema`, the table's definition is read from the server. That needs SELECT on
         every column of the table and a server with the schema call. AuthError is raised when
-        the table does not exist or the user lacks the privilege, which the server does not
-        tell apart, and RonDBError when the server has no such call.
+        the table does not exist or the user lacks the privilege, which a server with logins
+        does not tell apart; NotFoundError when a server without logins has no such table;
+        and RonDBError when the server has no schema call.
 
         With `schema`, nothing is asked: it is a `TableSchema`, or the columns as a mapping of
         name to DDL type (`{"id": "bigint", "price": "decimal(10,2)"}`) in table order, with
@@ -282,7 +283,7 @@ class Connection:
         parts = [
             (
                 table._handle(self._native),
-                _arrow(keys, table.schema)[0][0],
+                _arrow(keys, table.schema, only=table.primary_key)[0][0],
                 None if wanted is None else list(wanted),
             )
             for (_, wanted), (table, _, keys) in groups.items()
@@ -349,7 +350,10 @@ class Connection:
 
         The tables of the view are as the file describes them. Each is compared with the
         table on the server, in one schema request per table: a different primary key, a
-        column that is gone, or one of another kind raises `hops.errors.FeatureViewError`.
+        column that is gone, one of another kind, or a table that was altered or replaced
+        since the view was saved (another table id or schema version) raises
+        `hops.errors.FeatureViewError`. On a server without logins a table that does not
+        exist raises `hops.NotFoundError`.
         A table whose definition the server does not give, because it has no schema call or
         the user lacks SELECT on a column, is not compared, with a warning.
         """

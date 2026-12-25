@@ -59,10 +59,12 @@ class FeatureViewOffline:
         offline: Offline | None = None,
     ) -> str:
         """The statement that reads the feature vectors of the view, for
-        DuckDB or Spark. With `offline` it reads that object's relations as
-        they are now; without, each table under its RonDB database and name.
-        A window of an aggregate is counted back from the time of the call,
-        so the statement is for running now."""
+        DuckDB or Spark: the one `get_batch_data` runs. It selects the features
+        of a vector and the helper columns that the transformation functions
+        read; the functions are applied to its rows afterwards. With `offline`
+        it reads that object's relations as they are now; without, each table
+        under its RonDB database and name. A window of an aggregate is counted
+        back from the time of the call, so the statement is for running now."""
         tables = {
             (node.table.database, node.table.name): node.table for node in self.resolved.nodes
         }
@@ -73,7 +75,7 @@ class FeatureViewOffline:
             naming,
             start_time=start_time,
             end_time=end_time,
-            features=[feature.name for feature in self.vector_features],
+            features=self._read_names(labels=False, transformed=True),
         )
 
     def get_batch_data(
@@ -293,16 +295,18 @@ def _split(table: pa.Table, sizes: Sequence[float], seed: int | None) -> list[pa
 def _canonical_order(table: pa.Table) -> list[int]:
     """The rows in an order that depends on their values only: a query gives
     its rows in no defined order, and a seed has to give the same parts
-    whatever order they came in. Rows that are equal in every column that
-    sorts are interchangeable."""
+    whatever order they came in. Rows that are equal in every column are
+    interchangeable."""
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    keys = [
-        (name, "ascending")
-        for name, kind in zip(table.column_names, table.schema.types)
-        if not pa.types.is_nested(kind)
-    ]
-    if not keys:
-        return list(range(table.num_rows))
-    return pc.sort_indices(table, sort_keys=keys).to_pylist()
+    columns = []
+    for column in table.columns:
+        if pa.types.is_nested(column.type):
+            # Arrow sorts no nested values; their text orders them as well as
+            # any order would.
+            column = pa.array([repr(value) for value in column.to_pylist()], pa.large_string())
+        columns.append(column)
+    names = [f"c{at}" for at in range(len(columns))]
+    keys = [(name, "ascending") for name in names]
+    return pc.sort_indices(pa.table(columns, names=names), sort_keys=keys).to_pylist()

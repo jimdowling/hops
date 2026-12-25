@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import datetime as dt
+import os
+import signal
+import sys
+import threading
 from decimal import Decimal
 
 import pandas as pd
@@ -11,7 +15,7 @@ import pytest
 
 import hops
 from hops._table_io import _arrow, _each
-from hops.schema import Ring, TableSchema
+from hops.schema import ColumnType, Ring, TableSchema
 from rest_standin import Standin
 
 COLUMNS = {
@@ -205,7 +209,7 @@ def test_values_of_another_python_type_are_left_to_the_native_core(server):
         }
     )
     assert columns_written(bodies(server.requests[0])[0]) == {
-        "price": "12.5",
+        "price": "12.50",
         "day": "2026-01-02",
         "at": "2026-01-02 00:00:00.000000",
         "n": 3,
@@ -217,17 +221,10 @@ def test_values_of_another_python_type_are_left_to_the_native_core(server):
         ({"id": 1, "raw": "text"}, "column 'raw' is a binary: it cannot take Arrow Utf8"),
         ({"id": 2**64, "n": 1}, "column 'id': Python int too large"),
         ({"id": -1, "n": 1}, "column 'id': .*-1"),
-        ({"id": 1, "price": Decimal("1.005")}, None),
     ]:
-        if message is None:
-            server.written(200)
-            table.insert(row)
-            continue
         with pytest.raises(ValueError, match=message):
             table.insert(row)
-    # More decimals than the column has are for the server to refuse or to round.
-    assert columns_written(bodies(server.requests[1])[0]) == {"price": "1.005"}
-    assert len(server.requests) == 2
+    assert len(server.requests) == 1
 
 
 def test_upsert_update_and_delete_use_their_operations(server):
@@ -248,7 +245,7 @@ def test_upsert_update_and_delete_use_their_operations(server):
 def test_delete_takes_keys_in_every_form_and_ignores_other_columns(server):
     table = orders(server)
     for keys in ({"id": 1}, [{"id": 1}, {"id": 2}], pd.DataFrame(ROWS), pl.DataFrame(ROWS)):
-        server.written(200, 200)
+        server.written(*[200] * (1 if isinstance(keys, dict) else 2))
         table.delete(keys)
     assert bodies(server.requests[1]) == [
         {"filters": [{"column": "id", "value": 1}]},
@@ -508,3 +505,208 @@ def test_a_table_declared_without_a_connection_cannot_read_or_write():
     ):
         with pytest.raises(RuntimeError, match="shop.orders was declared without a connection"):
             call()
+
+
+def test_a_later_request_that_fails_is_not_an_error_that_says_try_again(server):
+    table = orders(server, batch_rows=1)
+    rows = [{"id": 1, "total": 1}, {"id": 2, "total": 2}]
+    for status in (503, 429, 504):
+        server.written(200)
+        server.reply("busy", status)
+        with pytest.raises(hops.RonDBError) as raised:
+            table.upsert(rows)
+        # The first row is written: sending the call again as it is would write it twice.
+        assert type(raised.value) is hops.RonDBError
+        assert raised.value.status == status
+        assert "the 1 rows before it were sent and answered" in raised.value.message
+    server.reply("busy", 503)
+    with pytest.raises(hops.UnavailableError):
+        table.upsert(rows)
+
+
+def test_a_reply_without_one_result_per_row_has_an_unknown_outcome(server):
+    table = orders(server, batch_rows=2)
+    rows = [{"id": i, "total": i} for i in range(3)]
+    server.reply({})
+    with pytest.raises(hops.UnknownOutcomeError, match="0 results for 2 rows"):
+        table.update(rows)
+    server.written(200, 200, 404)
+    with pytest.raises(hops.UnknownOutcomeError, match="3 results for 2 rows"):
+        table.update(rows)
+    server.reply('{"result":[')
+    with pytest.raises(hops.UnknownOutcomeError, match="cannot be read"):
+        table.delete(rows)
+    assert len(server.requests) == 3
+
+
+def test_an_interrupted_write_says_that_its_outcome_is_unknown(server):
+    server.reply(delay=5.0)
+    interrupt = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+    interrupt.start()
+    with pytest.raises(KeyboardInterrupt) as raised:
+        orders(server).insert({"id": 1, "total": 1})
+    interrupt.join()
+    # Notes on an exception came with Python 3.11.
+    if sys.version_info >= (3, 11):
+        assert any("may or may not have been applied" in note for note in raised.value.__notes__)
+
+
+def test_a_row_too_large_for_one_request_is_refused_before_anything_is_sent(server):
+    files = server.connection().table(
+        "files", schema={"id": "int", "body": "longblob"}, primary_key=["id"]
+    )
+    server.written(200)
+    server.written(200)
+    rows = [{"id": 1, "body": b"small"}, {"id": 2, "body": bytes(900_000)}]
+    with pytest.raises(ValueError, match="row 1 makes a request of 12.* bytes"):
+        files.insert(rows)
+    assert server.requests == []
+
+
+def test_a_float_outside_the_range_of_its_column_is_refused(server):
+    table = typed(server)
+    for key in (float(2**64), -1.0, 1.5):
+        with pytest.raises(ValueError, match="row 0, column 'id'"):
+            table.delete({"id": key})
+    with pytest.raises(ValueError, match="row 0, column 'n'"):
+        table.insert({"id": 1, "n": float(2**31)})
+    assert server.requests == []
+    server.written(200)
+    table.delete({"id": float(2**63)})
+    assert server.requests[0].operations[0]["body"]["filters"][0]["value"] == 2**63
+
+
+def test_a_decimal_is_sent_with_the_scale_of_its_column(server):
+    table = typed(server)
+    values = {
+        "12.5": "12.50",
+        "12.5000": "12.50",
+        "1.25e1": "12.50",
+        " +12.5 ": "12.50",
+        ".5": "0.50",
+        "12.": "12.00",
+        "-0.5": "-0.50",
+        "-0.000": "0.00",
+        "0012.5": "12.50",
+        "99999999.99": "99999999.99",
+    }
+    for value in [*values, 12.5, Decimal("12.5000"), 12]:
+        server.written(200)
+        table.insert({"id": 1, "price": value})
+    sent = [columns_written(bodies(request)[0])["price"] for request in server.requests]
+    assert sent == [*values.values(), "12.50", "12.50", "12.00"]
+    for value, message in [
+        ("12.505", "has more than the 2 decimals"),
+        (Decimal("1.005"), "has more than the 2 decimals"),
+        (0.1 + 0.2, "has more than the 2 decimals"),
+        ("12.50xyz", "is not a decimal number"),
+        ("", "is not a decimal number"),
+        ("-", "is not a decimal number"),
+        ("1e", "is not a decimal number"),
+        ("123456789.1", "has more than the 8 digits"),
+        ("1e9", "has more than the 8 digits"),
+    ]:
+        with pytest.raises(ValueError, match=f"row 0, column 'price': .*{message}"):
+            table.insert({"id": 1, "price": value})
+    assert len(server.requests) == len(values) + 3
+
+
+def test_an_unsigned_decimal_takes_no_negative_value(server):
+    table = server.connection().table(
+        "t", schema={"id": "int", "due": "decimal(6,2) unsigned"}, primary_key=["id"]
+    )
+    with pytest.raises(ValueError, match="row 0, column 'due': .*is negative"):
+        table.insert({"id": 1, "due": Decimal("-0.01")})
+    server.written(200)
+    table.insert({"id": 1, "due": "-0"})
+    assert columns_written(bodies(server.requests[0])[0]) == {"due": "0.00"}
+
+
+def test_a_time_given_as_text_is_sent_as_the_utc_time_it_names(server):
+    table = typed(server)
+    texts = {
+        "2026-01-02 12:00:00+02:00": "2026-01-02 10:00:00.000000",
+        "2026-01-02T12:00:00Z": "2026-01-02 12:00:00.000000",
+        "2026-01-02 12:00:00.5-0130": "2026-01-02 13:30:00.500000",
+        "2026-01-02 23:30+01": "2026-01-02 22:30:00.000000",
+        "2026-01-02 12:00": "2026-01-02 12:00:00.000000",
+        "2026-01-02": "2026-01-02 00:00:00.000000",
+        "2026-01-02 12:00:00.1234567": "2026-01-02 12:00:00.123456",
+    }
+    for text in texts:
+        server.written(200)
+        table.insert({"id": 1, "at": text, "seen": text})
+    sent = [columns_written(bodies(request)[0]) for request in server.requests]
+    assert sent == [{"at": value, "seen": value} for value in texts.values()]
+    for text in (
+        "yesterday",
+        "2026-13-01 00:00:00",
+        "2026-01-02 25:00:00",
+        "20260102120000",
+        "2026-01-02 12:00:00+25:00",
+        "2026-01-02 12:00:00 UTC",
+    ):
+        for column in ("at", "seen"):
+            with pytest.raises(ValueError, match=f"row 0, column '{column}': .*is not a date and"):
+                table.insert({"id": 1, column: text})
+    for text in ("2026-01-02 12:00:00", "2026-1-2", "02/01/2026"):
+        with pytest.raises(ValueError, match="row 0, column 'day': .*is not a date as"):
+            table.insert({"id": 1, "day": text})
+    assert len(server.requests) == len(texts)
+
+
+def test_a_frame_keeps_integers_exact_beside_a_missing_row(server):
+    server.reply(
+        '{"result": [{"code": 200, "body": {"data": {"id": 18446744073709551615, "n": 5}}},'
+        ' {"code": 404, "body": {"data": {}}}]}'
+    )
+    frame = typed(server).get_many([{"id": 2**64 - 1}, {"id": 1}], return_type="pandas")
+    assert frame["id"].iloc[0] == 2**64 - 1
+    assert frame["n"].iloc[0] == 5
+    assert frame["id"].isna().tolist() == [False, True]
+    assert (str(frame["id"].dtype), str(frame["n"].dtype)) == ("UInt64", "Int32")
+
+
+def test_text_that_a_character_set_would_store_differently_is_refused(server):
+    def text(charset):
+        return ColumnType("string", length=8, charset=charset)
+
+    columns = {
+        "id": "int",
+        "latin": text("latin1"),
+        "wide": text("utf16"),
+        "utf": text("utf8mb4"),
+        "plain": "varchar(8)",
+    }
+    schema = TableSchema.declare("shop", "names", columns, ["id"])
+    table = server.connection().table("names", schema=schema)
+    server.written(200)
+    table.insert({"id": 1, "latin": "abc", "utf": "é", "plain": "é"})
+    with pytest.raises(ValueError, match="row 0, column 'latin': .*latin1"):
+        table.insert({"id": 1, "latin": "é"})
+    with pytest.raises(ValueError, match="column 'wide' .*utf16"):
+        table.insert({"id": 1, "wide": "abc"})
+    assert len(server.requests) == 1
+
+
+def test_a_column_named_twice_is_refused(server):
+    table = orders(server)
+    for read in (
+        lambda: table.scan(["total", "total"], return_type="arrow"),
+        lambda: table.get({"id": 1}, ["total", "total"]),
+        lambda: table.get_many([{"id": 1}], ["note", "note"]),
+    ):
+        with pytest.raises(ValueError, match="named twice"):
+            read()
+    assert server.requests == []
+
+
+def test_a_delete_and_a_read_do_not_look_at_values_outside_the_key(server):
+    table = orders(server)
+    server.written(200)
+    assert table.delete({"id": 1, "unused": 2**100, "total": "many"}) == 1
+    server.reply("Not Found", 404)
+    assert table.get({"id": 1, "unused": 2**100}) is None
+    server.found(None)
+    assert table.get_many([{"id": 1, "unused": {1}}]) == [None]
+    assert bodies(server.requests[0]) == [{"filters": [{"column": "id", "value": 1}]}]

@@ -241,6 +241,42 @@ class TestExecuted:
 
         assert rows_of(result) == [(3, "found"), (3, "read back"), (4, "new"), (4, "same amount")]
 
+    def test_a_column_named_like_the_rank_of_the_subquery(self, con):
+        # A table can have a column of the name the generator would take.
+        ranked = table("shop", "ranked", {"id": "bigint", "hopsworks_source_rank": "int"}, ["id"])
+        con.register(
+            "ranked_changes",
+            append_table(
+                {"id": pa.int64(), "hopsworks_source_rank": pa.int32()},
+                [
+                    change("I", 1, 0, id=1, hopsworks_source_rank=7),
+                    change("U", 2, 0, id=1, hopsworks_source_rank=8),
+                    change("I", 2, 1, id=2, hopsworks_source_rank=1),
+                ],
+            ),
+        )
+        naming = PlainNaming({("shop", "ranked"): Relation(("ranked_changes",), APPEND)})
+        query = resolve(ranked.select(["id", "hopsworks_source_rank"]))
+
+        for dialect in (DUCKDB, RANKED_IN_A_SUBQUERY):
+            result = con.sql(generate(query, dialect, naming)).to_arrow_table()
+            assert rows_of(result) == [(1, 8), (2, 1)]
+        relation = source_relation(ranked, ["hopsworks_source_rank"], SPARK, naming)
+        assert ") hopsworks_source_rank_\nFROM" in relation
+        assert relation.endswith("WHERE hopsworks_source_rank_ = 1 AND `_op` <> 'D')")
+
+    @pytest.mark.parametrize("mode", [MIRROR, APPEND])
+    def test_a_table_without_a_snapshot_gives_no_rows(self, con, mode):
+        # Whatever is committed to it after it was looked up: here it has rows.
+        naming = PlainNaming(
+            {("shop", "transactions"): Relation(("transactions_changes",), mode, empty=True)}
+        )
+        relation = source_relation(tx, ["user_id", "note"], DUCKDB, naming)
+
+        assert relation == ('(SELECT "user_id", "note"\nFROM "transactions_changes"\nWHERE 1 = 0)')
+        result = con.sql(f"SELECT * FROM {relation} AS t").to_arrow_table()
+        assert (result.column_names, result.num_rows) == (["user_id", "note"], 0)
+
     def test_a_mirror_table_gives_its_rows(self, con):
         rows = [{"user_id": 1, "ts": T1, "amount": Decimal("1.50"), "note": "a"}]
         con.register("transactions_mirror", mirror_table(FIELDS, rows))

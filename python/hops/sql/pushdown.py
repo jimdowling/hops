@@ -18,7 +18,7 @@ from datetime import timedelta
 
 from hops import errors
 from hops.sql import filters
-from hops.sql.dialect import Dialect, bare, clauses
+from hops.sql.dialect import Dialect, bare, clauses, free_name
 from hops.sql.literals import base_type
 from hops.sql.model import (
     AGGREGATE,
@@ -59,10 +59,10 @@ def collect_table(ctx: Context, node: ResolvedNode, join: ResolvedJoin | None) -
     dialect = ctx.dialect
     spec = node.collect
     quote = dialect.quote
-    rank = bare(RANK)
     keys = [dialect.column(node.alias, key) for key in node.entity_key]
     values = [field.name for field in spec.fields[1:]]
     read = [*node.entity_key, spec.order_by.name, *values]
+    rank = bare(free_name(RANK, read))
     newest = (
         f"ROW_NUMBER() OVER (PARTITION BY {', '.join(keys)} "
         f"ORDER BY {ctx.column(spec.order_by)} DESC)"

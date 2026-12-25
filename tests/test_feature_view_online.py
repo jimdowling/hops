@@ -7,6 +7,7 @@ import pytest
 
 import hops
 from hops import errors, serving
+from hops._feature_view_online import _vectors
 from test_serving import (
     ACCOUNTS,
     LIMITS,
@@ -165,6 +166,46 @@ class TestFeatureVector:
         assert frame["last_tx_collect"].iloc[0] == newest
         polars = fv.get_feature_vector({"account_id": 1}, return_type="polars")
         assert polars["last_tx_collect"].to_list() == [newest]
+
+
+class TestNumpy:
+    """An array of numbers only where NumPy holds every value as it is."""
+
+    BIG = 2**53 + 1
+
+    def test_an_integer_beside_a_float_keeps_its_digits(self, db):
+        db.insert(accounts, [{"account_id": self.BIG, "plan": "big", "balance": 0.5}])
+        query = accounts.select(["account_id", "balance"])
+        fv = hops.FeatureView("big", 1, query, connection=db)
+
+        assert fv.get_feature_vector({"account_id": self.BIG}) == [self.BIG, 0.5]
+        array = fv.get_feature_vector({"account_id": self.BIG}, return_type="numpy")
+        batch = fv.get_feature_vectors([{"account_id": self.BIG}], return_type="numpy")
+
+        assert array.dtype == object and array.tolist() == [self.BIG, 0.5]
+        assert type(array[0]) is int and batch[0, 0] == self.BIG
+
+    @pytest.mark.parametrize(
+        ("values", "kind"),
+        [
+            ([[1, 2], [3, 4]], "i"),
+            ([[2**63 - 1, -(2**63)]], "i"),
+            ([[1.5, 2.5]], "f"),
+            ([[2**53, 0.5]], "f"),
+            ([[True, 2]], "i"),
+            ([[2**53 + 1, 0.5]], "O"),
+            ([[2**64 - 1, 1]], "O"),
+            ([[2**63, -1]], "O"),
+            ([[1, None]], "O"),
+            ([[1, "a"]], "O"),
+        ],
+    )
+    def test_the_array_is_of_numbers_when_they_all_fit(self, values, kind):
+        rows = [dict(zip("ab", row)) for row in values]
+
+        array = _vectors(rows, ["a", "b"], "numpy", batch=True)
+
+        assert array.dtype.kind == kind and array.tolist() == values
 
 
 class TestFeatureVectors:

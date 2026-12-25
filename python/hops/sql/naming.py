@@ -31,11 +31,14 @@ class Relation:
     """`parts` are the parts of the relation's name, outermost first, such as
     catalog, namespace and table. `mode` is one of `MODES`. `snapshot` is the
     id of the Iceberg snapshot to read the table at, None for its current
-    state."""
+    state. `empty` says the table had no snapshot when it was looked up: it
+    is read as no rows, also when a first snapshot is committed before the
+    statement runs."""
 
     parts: tuple[str, ...]
     mode: str = MIRROR
     snapshot: int | None = None
+    empty: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.parts, str):

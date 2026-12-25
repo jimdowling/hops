@@ -507,6 +507,41 @@ class TestOffline:
             fv.get_batch_data(offline=lake())
         assert "basket_per_year reads ['basket']" in str(error.value)
 
+    def test_the_batch_query_is_the_statement_that_batch_data_runs(self):
+        class Recording(TableOffline):
+            statements = ()
+
+            def execute(self, statement):
+                self.statements = (*self.statements, statement)
+                return super().execute(statement)
+
+        offline = Recording({("shop", "customers"): mirror_table(FIELDS, CUSTOMERS)})
+        fv = view(transformation_functions=[])
+
+        fv.get_batch_data(offline=offline)
+        statement = fv.get_batch_query(offline=offline)
+
+        assert statement == offline.statements[-1]
+        # The helper columns that the on-demand functions read are selected.
+        assert '"basket"' in statement and '"segment"' in statement
+        assert '"churned"' not in statement
+
+    def test_the_batch_query_of_a_view_whose_vector_is_computed(self):
+        fv = hops.FeatureView(
+            "basket",
+            1,
+            customers.select(["basket", "age"]),
+            training_helper_columns=["basket", "age"],
+            on_demand_functions=[basket_per_year],
+        )
+
+        assert [feature.name for feature in fv.transformed_features] == ["basket_per_year"]
+        assert fv.get_batch_query().startswith(
+            'SELECT "fg0"."basket" AS "basket", "fg0"."age" AS "age"\n'
+        )
+        batch = fv.get_batch_data(offline=lake(), return_type="arrow")
+        assert batch.column_names == ["basket_per_year"] and batch.num_rows == 13
+
     def test_a_context_reaches_the_functions(self):
         @udf(float, mode="arrow")
         def discounted(credit, context):
@@ -650,15 +685,42 @@ class TestSavedView:
         with pytest.raises(errors.FeatureViewError, match="format version 3"):
             hops.FeatureView.from_dict(document | {"formatVersion": 3})
 
-    def test_loading_a_view_executes_the_code_in_it(self):
+    def test_loading_a_view_executes_the_imports_in_it(self):
         document = view().to_dict()
         document["onDemandFunctions"][1]["sourceCode"] = (
-            "raise RuntimeError('the code of the file ran')\n"
-            + document["onDemandFunctions"][1]["sourceCode"]
+            "import a_module_that_is_not_there\n" + document["onDemandFunctions"][1]["sourceCode"]
         )
 
-        with pytest.raises(RuntimeError, match="the code of the file ran"):
+        with pytest.raises(ModuleNotFoundError, match="a_module_that_is_not_there"):
             hops.FeatureView.from_dict(document)
+
+    def test_a_view_whose_file_holds_other_code_is_refused(self):
+        document = view().to_dict()
+        document["onDemandFunctions"][1]["sourceCode"] += "raise RuntimeError('this ran')\n"
+
+        with pytest.raises(TransformationError, match="only import statements and"):
+            hops.FeatureView.from_dict(document)
+
+    def test_the_snapshots_of_a_training_read_are_saved(self):
+        class Pinned(TableOffline):
+            @property
+            def snapshots(self):
+                return {("shop", "customers"): 123}
+
+        fv = view(on_demand_functions=[], transformation_functions=[])
+        assert fv.to_dict()["trainingSnapshots"] == []
+        fv.training_data(offline=Pinned({("shop", "customers"): mirror_table(FIELDS, CUSTOMERS)}))
+
+        document = json.loads(json.dumps(fv.to_dict()))
+        loaded = hops.FeatureView.from_dict(document)
+
+        assert document["trainingSnapshots"] == [
+            {"database": "shop", "table": "customers", "snapshot": 123}
+        ]
+        assert loaded.training_snapshots == fv.training_snapshots == {("shop", "customers"): 123}
+        assert loaded.to_dict() == fv.to_dict()
+        del document["trainingSnapshots"]
+        assert hops.FeatureView.from_dict(document).training_snapshots == {}
 
 
 class TestThroughAConnection:

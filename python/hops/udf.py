@@ -25,7 +25,7 @@ from datetime import date, datetime
 from types import ModuleType
 from typing import Any
 
-from hops import errors
+from hops.errors import TransformationError
 
 __all__ = [
     "FeatureStatistics",
@@ -67,12 +67,6 @@ COMPUTED_STATISTICS = (
     "exact_num_distinct_values",
     "unique_values",
 )
-
-
-class TransformationError(errors.FeatureViewError):
-    """A transformation function is defined, attached to a feature view or
-    used in a way that cannot work: an input no read can give, statistics that
-    are not fitted, a result that is not what the function declares."""
 
 
 class FeatureStatistics:
@@ -169,7 +163,8 @@ def udf(
     - `"python"`: the values of one row; a value, or a tuple for several
       outputs. A missing value is None.
     - `"pandas"`: a pandas Series per parameter; a Series, or for several
-      outputs a DataFrame or a tuple of Series.
+      outputs a DataFrame or a tuple of Series. Integers and booleans with a
+      missing value among them come in a nullable dtype (`Int64`, `boolean`).
     - `"arrow"`: a `pyarrow.Array` per parameter; an array, or for several
       outputs a tuple of arrays or a `pyarrow.StructArray`. A missing value is
       null and never NaN.
@@ -400,8 +395,10 @@ class Udf:
     def from_dict(cls, value: Mapping[str, Any]) -> Udf:
         """The function of a document of `to_dict`.
 
-        This executes `sourceCode`: its import statements and the definition
-        of the function. A document is to be trusted like code.
+        This executes `sourceCode`: its import statements, with what the
+        imported modules do when they load, and the definition of the
+        function. Source that holds anything else is refused. A document is
+        to be trusted like code.
         """
         name = value["name"]
         function = _load_function(value["sourceCode"], name)
@@ -599,10 +596,14 @@ def _imports(function: Callable[..., Any], block: str) -> list[str]:
     lines: list[str] = []
     unknown: list[str] = []
     for used in sorted(_global_names(block, name)):
-        if used in written:
-            lines.extend(line for line in written[used] if line not in lines)
-        elif used in module_globals:
-            line = _import_of(used, module_globals[used], function.__module__)
+        statements, imported = written.get(used, ((), _ABSENT))
+        held = module_globals.get(used, _ABSENT)
+        # A name can be bound again after its import: the statements are kept
+        # only while they give what the name holds.
+        if held is not _ABSENT and imported is held:
+            lines.extend(line for line in statements if line not in lines)
+        elif held is not _ABSENT:
+            line = _import_of(used, held, function.__module__)
             if line is None:
                 unknown.append(used)
             else:
@@ -617,9 +618,13 @@ def _imports(function: Callable[..., Any], block: str) -> list[str]:
     return lines
 
 
-def _module_imports(function: Callable[..., Any]) -> dict[str, list[str]]:
+_ABSENT = object()
+
+
+def _module_imports(function: Callable[..., Any]) -> dict[str, tuple[list[str], Any]]:
     """The top-level import statements of the function's module, by the name
-    each binds, with relative imports written out."""
+    each binds, with relative imports written out, and what the last of them
+    binds the name to: `_ABSENT` when that module is not imported."""
     try:
         file = inspect.getsourcefile(function)
         tree = ast.parse("".join(linecache.getlines(file))) if file else None
@@ -628,16 +633,17 @@ def _module_imports(function: Callable[..., Any]) -> dict[str, list[str]]:
     if tree is None:
         return {}
     package = function.__globals__.get("__package__") or ""
-    written: dict[str, list[str]] = {}
+    written: dict[str, tuple[list[str], Any]] = {}
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
-                    line = f"import {alias.name} as {alias.asname}"
+                    bound, line = alias.name, f"import {alias.name} as {alias.asname}"
                 else:
-                    line = f"import {alias.name}"
+                    bound, line = alias.name.split(".")[0], f"import {alias.name}"
                 # `import a.b` binds `a`, and so can several statements.
-                written.setdefault(alias.asname or alias.name.split(".")[0], []).append(line)
+                lines = written.get(alias.asname or bound, ([], None))[0]
+                written[alias.asname or bound] = ([*lines, line], sys.modules.get(bound, _ABSENT))
         elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
             module = "." * node.level + (node.module or "")
             if node.level:
@@ -649,9 +655,12 @@ def _module_imports(function: Callable[..., Any]) -> dict[str, list[str]]:
                 if alias.name == "*":
                     continue
                 line = f"from {module} import {alias.name}"
-                written[alias.asname or alias.name] = [
-                    f"{line} as {alias.asname}" if alias.asname else line
-                ]
+                # A submodule is imported from its package by name as well.
+                submodule = sys.modules.get(f"{module}.{alias.name}", _ABSENT)
+                written[alias.asname or alias.name] = (
+                    [f"{line} as {alias.asname}" if alias.asname else line],
+                    getattr(sys.modules.get(module), alias.name, submodule),
+                )
     return written
 
 
@@ -675,23 +684,37 @@ def _load_function(source: str, name: str) -> Callable[..., Any]:
     """Executes `source` in a namespace of its own and returns the function
     `name` it defines, without the decorators, annotations and defaults it was
     written with: they can name things the source does not carry, and the
-    reserved parameters are passed on every call."""
+    reserved parameters are passed on every call.
+
+    The source is what `Udf.source` writes: import statements and the one
+    definition. Anything else in it is refused before any of it runs.
+    """
     try:
         tree = ast.parse(source)
     except SyntaxError as error:
         raise TransformationError(f"the stored source of {name} does not parse: {error}") from error
-    found = False
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            found = True
-            node.decorator_list = []
-            node.returns = None
-            node.args.defaults = []
-            node.args.kw_defaults = [None] * len(node.args.kwonlyargs)
-            for argument in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                argument.annotation = None
-    if not found:
+    definitions = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    if not definitions:
         raise TransformationError(f"the stored source of {name} does not define it")
+    node = definitions[0]
+    other = [
+        each
+        for each in tree.body
+        if each is not node and not isinstance(each, (ast.Import, ast.ImportFrom))
+    ]
+    if other:
+        raise TransformationError(
+            f"the stored source of {name} holds only import statements and the definition of "
+            f"{name} when hops writes it; line {other[0].lineno} is something else"
+        )
+    node.decorator_list = []
+    node.returns = None
+    node.args.defaults = []
+    node.args.kw_defaults = [None] * len(node.args.kwonlyargs)
+    for argument in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+        argument.annotation = None
     namespace: dict[str, Any] = {"__name__": f"hops_udf_{name}", "__builtins__": builtins}
     # A saved feature view carries its functions as code, and this is where
     # that code runs: `FeatureView.from_dict` says so to its callers.

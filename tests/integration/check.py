@@ -476,6 +476,55 @@ def types(db):
     assert table.get_many(keys, return_type="polars")["seen"].to_list() == [stored["seen"]]
     assert table.delete(keys) == 1
 
+    # Values given as text or as numbers of another type are sent as the column means them.
+    # The server on its own takes what follows a decimal for nothing, and a time with an
+    # offset as if the offset were not there.
+    key = {"id": 7}
+    if table.get(key, ["tiny"]) is not None:
+        table.delete(key)
+    given = {
+        "id": 7,
+        "price": "12.5000",
+        "at": "2026-01-02 12:00:00+02:00",
+        "seen": "2026-01-02T12:00:00.5+02:00",
+        "plain": "2026-01-02 12:00:00.999999",
+        "day": "2026-01-02",
+        "ratio": 1.23486328125,
+    }
+    assert table.insert(given) == 1
+    columns = ["price", "at", "seen", "plain", "day"]
+    stored = {
+        "price": Decimal("12.50"),
+        "at": dt.datetime(2026, 1, 2, 10, 0),
+        "seen": dt.datetime(2026, 1, 2, 10, 0, 0, 500000, tzinfo=UTC),
+        # The digits a column does not keep are cut off, not rounded as MySQL rounds them.
+        "plain": dt.datetime(2026, 1, 2, 12, 0),
+        "day": dt.date(2026, 1, 2),
+    }
+    read = table.get(key, columns)
+    assert read == stored, read
+    assert str(read["price"]) == "12.50"
+    only_this = {"op": "CMP", "column": "id", "cond": "EQ", "value": 7}
+    # A scan gives a FLOAT as it is stored. A read by key gives it as MySQL prints one, with
+    # six significant digits, until the server prints more.
+    assert table.scan(["ratio"], filters=only_this) == [{"ratio": 1.2348633}]
+    assert table.get(key, ["ratio"])["ratio"] in (1.23486, 1.2348633)
+    table.delete(key)
+    for column, value in [
+        ("price", "12.505"),
+        ("price", 0.1 + 0.2),
+        ("price", "12.50xyz"),
+        ("price", "123456789"),
+        ("at", "2026-01-02 12:00:00 UTC"),
+        ("seen", "yesterday"),
+        ("day", "2026-01-02 12:00:00"),
+        ("big", float(2**63)),
+        ("id", float(2**64)),
+    ]:
+        refused = {"id": 7, "tiny": 1} | {column: value}
+        raised(ValueError, lambda refused=refused: table.insert(refused))
+    assert table.get(key, ["tiny"]) is None
+
 
 def main():
     db = connect()

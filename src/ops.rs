@@ -39,10 +39,15 @@ pub enum Error {
     /// The server could not be reached, or did not answer a read. Nothing was changed by this
     /// request.
     Unavailable(String),
-    /// A write was sent and no reply came: it may or may not have been applied.
+    /// A write was sent and no usable reply came: it may or may not have been applied.
     UnknownOutcome(String),
-    /// The caller's interrupt check stopped the wait for a reply.
-    Interrupted,
+    /// A write of several requests stopped at a later one, which the server did not take.
+    /// The rows of the requests before it are written, so the call cannot be sent again as
+    /// it is, whatever `status` says about the request that failed.
+    Partial { status: u16, message: String },
+    /// The caller's interrupt check stopped the wait for a reply. With `write`, to a write:
+    /// it may or may not have been applied.
+    Interrupted { write: bool },
     /// The server answered with `status`. `failed` holds the position and status of each row
     /// that failed in a batch that was accepted as a whole, and is empty otherwise.
     Status {
@@ -558,8 +563,24 @@ impl Client {
             let reply = self
                 .exchange(method, path, &body, timeout, true)
                 .map_err(|error| in_request(error, &range, count))?;
-            let failed: Vec<(usize, u16)> = parse::<BatchReply>(&reply)?
-                .result
+            // The request was answered with 200, but not in a way that says what became of
+            // each row.
+            let unknown = |reason: String| {
+                let message = format!("the server's reply to a write cannot be read: {reason}");
+                in_request(Error::UnknownOutcome(message), &range, count)
+            };
+            let results = match serde_json::from_slice::<BatchReply>(&reply) {
+                Ok(reply) => reply.result,
+                Err(error) => return Err(unknown(error.to_string())),
+            };
+            if results.len() != range.len() {
+                return Err(unknown(format!(
+                    "{} results for {} rows",
+                    results.len(),
+                    range.len()
+                )));
+            }
+            let failed: Vec<(usize, u16)> = results
                 .iter()
                 .enumerate()
                 .filter(|(_, result)| result.code != 200)
@@ -582,7 +603,8 @@ impl Client {
 
     /// Splits `count` operations into requests of at most `batch_rows` operations and about
     /// `batch_bytes` bytes each. Encodes every operation once, so an operation that cannot be
-    /// sent fails here, before anything is sent.
+    /// sent, or that alone is more than the server takes in a request, fails here, before
+    /// anything is sent.
     fn requests(
         &self,
         count: usize,
@@ -594,6 +616,13 @@ impl Client {
         for at in 0..count {
             scratch.clear();
             entry(at, &mut scratch)?;
+            if scratch.len() + ENVELOPE > self.request_bytes {
+                return Err(Error::Invalid(format!(
+                    "row {at} makes a request of {} bytes, and the server takes {} in one",
+                    scratch.len() + ENVELOPE,
+                    self.request_bytes
+                )));
+            }
             let full = at - start >= self.batch_rows || bytes + scratch.len() > self.batch_bytes;
             if full && at > start {
                 ranges.push(start..at);
@@ -619,12 +648,13 @@ impl Client {
     ) -> Result<Vec<u8>, Error> {
         let deadline = timeout.unwrap_or(self.timeout);
         let started = Instant::now();
+        let left = || deadline.saturating_sub(started.elapsed());
         let mut retries = if write { 0 } else { READ_RETRIES };
         loop {
-            let left = deadline.saturating_sub(started.elapsed());
-            let reason = match self.send(method, path, body, left) {
+            let reason = match self.send(method, path, body, left()) {
                 Ok(reply) => return Ok(reply),
-                Err(Failure::NotConnected(_)) if retries > 0 && left > RETRY_PAUSE => {
+                // The time the failed attempt took is gone from what is left for another.
+                Err(Failure::NotConnected(_)) if retries > 0 && left() > RETRY_PAUSE => {
                     retries -= 1;
                     std::thread::sleep(RETRY_PAUSE);
                     continue;
@@ -638,7 +668,7 @@ impl Client {
                     )));
                 }
                 Err(Failure::NoReply(reason)) => format!("no answer from {}: {reason}", self.base),
-                Err(Failure::Interrupted) => return Err(Error::Interrupted),
+                Err(Failure::Interrupted) => return Err(Error::Interrupted { write }),
                 Err(Failure::Status(status, body)) => {
                     return Err(Error::Status {
                         status,
@@ -668,7 +698,8 @@ fn request(
     Ok(body)
 }
 
-/// Says which rows the failed request of a larger write held, and what went before it.
+/// Says which rows the failed request of a larger write held, and what went before it. A
+/// failure that would mean "send it again later" means that only for the first request.
 fn in_request(error: Error, range: &Range<usize>, count: usize) -> Error {
     if range.len() == count {
         return error;
@@ -680,9 +711,22 @@ fn in_request(error: Error, range: &Range<usize>, count: usize) -> Error {
         range.end - 1,
         range.start
     );
+    let later = range.start > 0;
     match error {
         Error::UnknownOutcome(message) => Error::UnknownOutcome(message + &place),
+        Error::Unavailable(message) if later => Error::Partial {
+            status: 0,
+            message: message + &place,
+        },
         Error::Unavailable(message) => Error::Unavailable(message + &place),
+        Error::Status {
+            status: status @ (429 | 503 | 504),
+            message,
+            ..
+        } if later => Error::Partial {
+            status,
+            message: message + &place,
+        },
         Error::Status {
             status,
             message,
@@ -717,8 +761,7 @@ fn parse<'a, T: Deserialize<'a>>(reply: &'a [u8]) -> Result<T, Error> {
     serde_json::from_slice(reply).map_err(|error| unreadable(error.to_string()))
 }
 
-/// A reply with status 200 that does not read as what the call returns. For a write, the rows
-/// of the request were written.
+/// A reply to a read, with status 200, that does not read as what the call returns.
 fn unreadable(reason: String) -> Error {
     Error::Status {
         status: 200,
@@ -1259,6 +1302,107 @@ mod tests {
         };
         let error = server.client().scan(&slashed, b"{}", None).unwrap_err();
         assert!(matches!(error, Error::Invalid(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_later_request_the_server_does_not_take_is_a_partial_write() {
+        let busy = || Reply::Status(503, "busy".to_string());
+        let server = Server::start(vec![written(&[200]), busy(), busy()]);
+        let client = server.client_with(Duration::from_secs(5), 1, 1 << 19, || false);
+        let rows = batch(vec![("id", ids(0..2)), ("total", ids(0..2))]);
+        match client.write(&orders(), Write::Append, &rows, &key(), false, None) {
+            Err(Error::Partial {
+                status: 503,
+                message,
+            }) => assert!(
+                message.contains("the 1 rows before it were sent and answered"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // Nothing is written when the first request is the one not taken.
+        let error = client
+            .write(&orders(), Write::Append, &rows, &key(), false, None)
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Status { status: 503, .. }),
+            "{error:?}"
+        );
+        let unreachable = in_request(Error::Unavailable("refused".to_string()), &(1..2), 2);
+        assert!(
+            matches!(unreachable, Error::Partial { status: 0, .. }),
+            "{unreachable:?}"
+        );
+        let first = in_request(Error::Unavailable("refused".to_string()), &(0..1), 2);
+        assert!(matches!(first, Error::Unavailable(_)), "{first:?}");
+    }
+
+    #[test]
+    fn a_reply_that_does_not_account_for_every_row_is_an_unknown_outcome() {
+        let server = Server::start(vec![
+            ok("{}"),
+            written(&[200, 200, 404]),
+            ok("{\"result\":["),
+        ]);
+        let client = server.client();
+        let rows = batch(vec![("id", ids(0..2)), ("total", ids(0..2))]);
+        for reason in ["0 results for 2 rows", "3 results for 2 rows", "EOF"] {
+            match client.write(&orders(), Write::Update, &rows, &key(), false, None) {
+                Err(Error::UnknownOutcome(message)) => {
+                    assert!(message.contains(reason), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[test]
+    fn a_row_larger_than_a_request_may_be_stops_the_call_before_anything_is_sent() {
+        let server = Server::start(vec![]);
+        let note = "n".repeat((1 << 20) + 1);
+        let rows = batch(vec![
+            ("id", ids(0..2)),
+            ("note", texts(vec![Some("small"), Some(&note)])),
+        ]);
+        match server
+            .client()
+            .write(&orders(), Write::Insert, &rows, &key(), false, None)
+        {
+            Err(Error::Invalid(message)) => assert!(
+                message.starts_with("row 1 makes a request of 1048"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn a_read_gives_up_when_a_connection_attempt_has_spent_its_time() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Takes connections and says nothing, so a TLS handshake lasts until the deadline.
+        std::thread::spawn(move || listener.incoming().flatten().collect::<Vec<_>>());
+        let client = client_to(
+            &format!("https://127.0.0.1:{port}/0.1.0"),
+            Duration::from_millis(400),
+            256,
+            1 << 19,
+            || false,
+        );
+        let started = Instant::now();
+        match client.ping(None) {
+            Err(Error::Unavailable(message)) => {
+                assert!(message.starts_with("cannot connect"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(550),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
