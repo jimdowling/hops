@@ -96,7 +96,7 @@ class Backend:
         view = self._vectors.get(columns)
         if view is None:
             view = self._connection.create_feature_view(
-                f"customer_features_{len(columns)}", 1, self._customers.select(list(columns))
+                f"customer_features_{len(columns)}", self._customers.select(list(columns)), 1
             )
             self._vectors[columns] = view
         if len(keys) == 1:
@@ -112,7 +112,7 @@ class Backend:
             if pct is not None:
                 query = query.filter(events.merchant_id < datagen.MERCHANT_BELOW[pct])
             name = f"latest_events_{n}" if pct is None else f"latest_events_{n}_below_{pct}"
-            view = self._connection.create_feature_view(name, 1, query.collect(n))
+            view = self._connection.create_feature_view(name, query.collect(n), 1)
             self._latest[n, pct] = view
         [newest] = view.get_feature_vector({KEY: key})
         return [
@@ -130,7 +130,7 @@ class Backend:
                 kept = kept & (events.merchant_id < datagen.MERCHANT_BELOW[pct])
             name = f"newest_events_{n}" if pct is None else f"newest_events_{n}_below_{pct}"
             view = self._connection.create_feature_view(
-                name, 1, events.select([]).filter(kept).aggregate(AGGREGATES)
+                name, events.select([]).filter(kept).aggregate(AGGREGATES), 1
             )
             names = [feature.name for feature in view.vector_features]
             prepared = view, [names.index(name) for name in AGGREGATE_ORDER]

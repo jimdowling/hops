@@ -264,7 +264,7 @@ class TestArguments:
             return arg1 * context["factor"] + arg2 + statistics.arg1.max
 
         assert weighted.arguments == ("arg1", "arg2")
-        result = weighted.execute(2, 3, statistics={"arg1": {"max": 100}}, context={"factor": 10})
+        result = weighted.executor({"arg1": {"max": 100}}, {"factor": 10}).execute(2, 3)
         assert result == 123
 
     def test_statistics_of_something_that_is_no_argument(self):
@@ -457,9 +457,7 @@ class TestExecute:
 
         bound = offset("price")
 
-        assert (
-            bound.execute(5.0, statistics={"value": {"mean": 3.0}}, context={"shift": 10}) == 12.0
-        )
+        assert bound.executor({"value": {"mean": 3.0}}, {"shift": 10}).execute(5.0) == 12.0
 
     def test_statistics_that_are_not_given_are_none(self):
         of_value = TransformationStatistics("value")
@@ -723,6 +721,7 @@ class TestStoredFunction:
             "droppedArgumentNames": ["amount"],
             "statisticsArgumentNames": [],
             "outputColumnNames": ["price_root", "mass_floor"],
+            "transformationContext": {},
         }
         assert root_and_floor.to_dict()["outputColumnNames"] is None
 
@@ -745,7 +744,7 @@ class TestStoredFunction:
 
         assert loaded.statistics_arguments == ("amount",)
         assert loaded.statistics_features == ("price",)
-        assert loaded.execute(5.0, statistics={"amount": {"mean": 3.0, "std_dev": 2.0}}) == 1.0
+        assert loaded.executor({"amount": {"mean": 3.0, "std_dev": 2.0}}).execute(5.0) == 1.0
 
     def test_an_arrow_function_has_its_imports(self):
         loaded = Udf.from_dict(log_amount.to_dict())

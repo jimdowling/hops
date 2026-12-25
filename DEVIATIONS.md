@@ -57,14 +57,35 @@ Hopsworks serves a view through the REST server's feature store calls, which rea
 - **`return_type="numpy"`** gives an array of numbers only when NumPy holds every value exactly; a value that is not a number, or a bigint beyond 2^53 beside a float, gives an object array.
 - **`timeout`** bounds the requests of a read. Transformation functions and the conversion to the return type come after the last answer and are not bounded, and a read that sends nothing does not time out.
 - **Errors** of a read are `EntryError` and `MissingFeaturesError`.
-- Not available: `passed_features`, the async reads, `scan_vectors` over joined tables.
+- **One client.** `external`, `force_rest_client`, `n_processes` and the arguments of `init_serving` that choose and configure clients have no effect. `force_sql_client` and `logging_data` are refused.
+- **Passed features** replace what is read before missing rows are looked for, and a table whose features are all passed is not read and needs no key. A passed value that is no feature of a vector is an input of the transformation functions.
+- **The async reads** run the read in a thread.
+- Not available: `scan_vectors` over joined tables, `find_neighbors`.
+
+## Feature views and training datasets
+
+`tests/test_conformance.py` compares the names, arguments, order and defaults of the feature view and of the methods that make one with those of the Hopsworks client. What is added has a default: `offline=` and `transformed=` of training data, `dialect=` and `offline=` of `get_batch_query`, `timeout=` of the helper reads, `on_demand_functions=` and `online=` of `create_feature_view`.
+
+- **Where they are kept.** Views, training dataset versions and transformation functions are kept in a directory, the `registry` of the connection. Without one a view and its versions are in the program that made it, and the methods that get a view raise an error.
+- **A view does not change** but for its description. The properties that Hopsworks lets be set, such as `labels` and `query`, are read-only.
+- **Services of Hopsworks.** Tags, keywords, alerts, monitoring, scheduled statistics, feature logging, models, deployments and provenance raise `NotSupportedError`, as do spines and lookbacks.
+- **`create_training_data` and the like** write the files before they return, and give None where Hopsworks gives a job. They write one Parquet, CSV or TSV file for each split. `coalesce`, `write_options` and `read_options` have no effect, and `storage_connector` and `data_source` are refused: `location` is a directory or a URI of pyarrow.
+- **A version in memory is read again at its snapshots,** those of the first read of every table. When one has expired the getter raises `SnapshotError`.
+- **A random split without a seed** is given one, which the version records, so that it can be read again.
+- **Sizes with a start or an end time only** split the rows between the two times at random. Hopsworks makes two time ranges that overlap.
+- **`transformation_context` is not recorded** with a version. A getter for a version in memory needs the same one for the same values.
+- **Batch data without a version chosen** uses the statistics of version 1, with a warning, as `init_serving()` does. Hopsworks raises.
+- **Statistics set by hand** with `view.statistics` or `fit_statistics` are used by every read, of training data too, until `init_serving` or `init_batch_scoring` chooses a version.
+- **`get_training_dataset_statistics`** computes the statistics after transformation when it is called. Those before transformation are of the features whose statistics a function reads.
+- **Names of keys and event times** that the query does not select are `<database>_<table>_<column>`, where Hopsworks has `<feature store>_<group>_<version>_<column>`.
+- **`dataframe_type="arrow"`** gives pyarrow Tables. There is no Spark.
 
 ## Offline
 
 - **What is read.** A mirror-mode table of lakeSync is read as it is. An append-mode table is read as the newest row of each primary key, without deleted keys. Point-in-time joins order by the declared event time over that relation. A row corrected later with an earlier event time is seen in its corrected form.
 - **The limit** of a query is part of the statement. Hopsworks applies it in the client.
 - **DuckDB identifiers** are printed with double quotes by the generator. Hopsworks prints backticks and rewrites them before execution.
-- **Each read is pinned to a snapshot.** The newest snapshot of every table is looked up when a read starts and the statement reads the table at that snapshot, so every reference to a table in one statement sees the same rows. `training_snapshots` of a view keeps those of its last training read. A table that has no snapshot when the read starts is read as no rows. RonDB tables that are mapped to one Iceberg table are read at one snapshot.
+- **Each read is pinned to a snapshot.** The newest snapshot of every table is looked up when a read starts and the statement reads the table at that snapshot, so every reference to a table in one statement sees the same rows. A training dataset version records those of its read. A table that has no snapshot when the read starts is read as no rows. RonDB tables that are mapped to one Iceberg table are read at one snapshot.
 - **Event-time bounds** of a batch or training read are filters on the root's event time, from `start_time` inclusive to `end_time` exclusive, as in Hopsworks.
 - **The window of an aggregate** in a read that is not point-in-time is counted back from the time of the read, printed as a timestamp literal, and has no upper bound, as online and in Hopsworks: a row with a later event time counts. Aggregates are always cast to their output type, since a column of hops always has a type.
 - **A bound on an event time that is a number of milliseconds** is rounded up when it has a fraction of one, for the start and for the end; Hopsworks takes whole milliseconds. On a DATE event time a bound counts by its day, as in Hopsworks: the day of the start is read, the day of the end is not.
@@ -76,7 +97,7 @@ Hopsworks serves a view through the REST server's feature store calls, which rea
 - **Spark statements are for Spark 4.** An apostrophe in a string is doubled, as Hopsworks prints it; Spark 3 reads that as two adjacent strings and drops the apostrophe.
 - **The rank form for Spark** refuses two different columns that would get one name in a WITH query and asks for a prefix; Hopsworks prints both. Where a nested chain stands beside plain joins, the chain is joined with INNER when any join of the chain is INNER, so that the result equals the ASOF form; Hopsworks takes the type of the last nested join.
 - **The ASOF form** selects the features of the query only. Hopsworks also selects a filtered column of a nested table.
-- **Training data is split in memory.** With a seed, the rows are first put in an order of their values, so the same rows give the same parts whatever order they were read in.
+- **Training data is split at random in memory.** The rows are first put in an order of their values, so the same rows and seed give the same parts whatever order they were read in.
 - **Collect and aggregate under a point-in-time join** use the plans of Hopsworks: a running window read through the point-in-time join, the timeline of the labels where the rank form joins on the entity key, and the windowed timeline for an aggregate with a window or a time-to-live. A statement with such an aggregate joined to the root takes the rank form in the DuckDB dialect too, as in Hopsworks. The statements are compared byte for byte with the backend's 23 expected files.
 - **The windowed timeline** computes its buckets in floating point, as Hopsworks prints them. That is exact for event times within 2^53 microseconds of the epoch, the years 1684 to 2255.
 - **The window of an aggregate** in a point-in-time read holds the events from the label's time minus the window up to the label's time, both ends included, as in Hopsworks.
@@ -95,9 +116,11 @@ The decorator, the modes, the binding of inputs by argument name, aliases, drops
 - **A pandas function** gets integers and booleans that have a missing value among them in a nullable dtype (`Int64`, `boolean`), so that integers stay exact and one vector and a table compute with the same numbers. Hopsworks passes float64 offline and an object Series online.
 - **A timestamp result** is UTC without a zone; Hopsworks gives it the zone of the process. `datetime.time` is not an output type.
 - **In an online batch** only pandas functions are called once per vector. Hopsworks calls every function per vector as soon as one pandas function is attached.
-- **`transform=False` and `transformed=False`** leave out the model-dependent functions only; on-demand features are always computed.
-- **Inputs online** are taken from the request parameters, then the vector, then the entry. Offline a request parameter has to be a feature of the view, typically a training helper column; a helper column that a function reads is read for it.
-- **Statistics** are computed locally from the training rows: count, nulls, min, max, sum, mean and sample standard deviation for numbers; the distinct count and up to 1,000 distinct values for integers, strings and booleans. There are no percentiles or histograms. They are kept on the view and in its file. A training read fits them, on the training part of a split, only when the view has none.
+- **`transformed=False`** leaves out the model-dependent functions only; on-demand features are always computed offline. Online, `on_demand_features=False` with `transform=False` leaves them out too, as in Hopsworks.
+- **Inputs online** are taken from the request parameters, then the vector, then the passed features that are no feature of a vector, then the entry. Offline a request parameter has to be a feature of the view, typically a training helper column; a helper column that a function reads is read for it.
+- **Statistics** are computed locally from the training rows: count, nulls, min, max, sum, mean and sample standard deviation for numbers; the distinct count and up to 1,000 distinct values for integers, strings and booleans, with their counts as a histogram; and 99 percentiles for numbers. Each training read computes them, on the training part of a split, for the version it makes.
 - **Refused when the view is made:** an input of a model-dependent function that is neither a feature nor an output of another function; an output with the name of a column its function does not read; an on-demand function that reads a label; two functions that read the statistics of one name, one before a function replaces that column and one after (statistics are kept by name: give the replacement another name with `alias()`; Hopsworks fits the statistics of a name once and gives them to both). A model-dependent function that reads a label runs only on data that holds the labels, as in Hopsworks.
 - **A saved function** is its definition and the imports it uses, written as the names are bound when the view is saved. Loading a view executes those imports and that definition and refuses a file whose function source holds anything else, so a view file is to be trusted like code. A function that uses other names of its module, or variables of an enclosing function, cannot be saved.
-- Not available: the built-in functions of Hopsworks (scalers, encoders, imputers), Spark, the process pool.
+- **The built-in functions** are those of Hopsworks, compared with them in the tests. `one_hot_encoder` has its outputs once there is a training dataset version.
+- **The context of a call** replaces the one set on a function; the two are not merged.
+- Not available: Spark, the process pool.

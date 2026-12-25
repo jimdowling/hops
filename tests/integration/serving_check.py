@@ -240,7 +240,7 @@ def view_of(db, t):
         )
         .join(t.tx.select(["amount", "category"]).collect(3), on=["account_id"], prefix="last_")
     )
-    return db.create_feature_view("accounts", 1, query, inference_helper_columns=["opened"])
+    return db.create_feature_view("accounts", query, 1, inference_helper_columns=["opened"])
 
 
 def expected(account_id, accounts=ACCOUNTS, transactions=TX):
@@ -385,7 +385,7 @@ def scans(db, t, fv):
     ]
     assert fv.scan_vectors({"account_id": NOBODY}, return_type="list") == []
 
-    history = hops.FeatureView("history", 1, t.tx.select(["ts", "amount", "fee"]), connection=db)
+    history = hops.FeatureView("history", t.tx.select(["ts", "amount", "fee"]), 1, connection=db)
     stored = sorted((row for row in TX if row["account_id"] == A5), key=lambda row: row["ts"])
     wanted = [{name: row[name] for name in ("ts", "amount", "fee")} for row in stored[::-1]]
     assert history.scan_vectors({"account_id": A5}, limit=5, return_type="list") == wanted[:5]
@@ -408,7 +408,7 @@ def string_keys(db, t):
     }
     for table in (t.visits, t.visits_ci, t.visits_exact):
         query = table.select([]).aggregate({"*": ["count"], "pages": ["sum"]})
-        fv = db.create_feature_view(table.name, 1, query)
+        fv = db.create_feature_view(table.name, query, 1)
         [aggregate] = fv._vector_plan().reads
         found = (aggregate.grouped is not None, fv.get_feature_vectors(entries))
         assert found == wanted[table.name], (table.name, found)
@@ -423,7 +423,7 @@ def filters(db, t):
         .filter(t.tx.fee <= 2)
         .aggregate({"*": ["count"], "amount": ["max"]})
     )
-    fv = hops.FeatureView("recent", 1, recent, connection=db)
+    fv = hops.FeatureView("recent", recent, 1, connection=db)
     assert fv.get_feature_vector({"account_id": A1}) == [2, Decimal("50.00")]
     assert fv.get_feature_vectors([{"account_id": A1}, {"account_id": A2}]) == [
         [2, Decimal("50.00")],
@@ -433,14 +433,14 @@ def filters(db, t):
     # What no statement can apply is refused when the view is made, unless it is made for
     # offline reads.
     by_text = t.tx.select([]).filter(t.tx.category == "food").aggregate({"*": ["count"]})
-    raised(errors.StringFilterOnlineError, lambda: db.create_feature_view("food", 1, by_text))
-    offline_only = db.create_feature_view("food", 1, by_text, online=False)
+    raised(errors.StringFilterOnlineError, lambda: db.create_feature_view("food", by_text, 1))
+    offline_only = db.create_feature_view("food", by_text, 1, online=False)
     raised(
         errors.StringFilterOnlineError,
         lambda: offline_only.get_feature_vector({"account_id": A1}),
     )
     either = t.tx.select([]).filter((t.tx.fee > 1) | (t.tx.tip > 1)).aggregate({"*": ["count"]})
-    refused = raised(errors.UnservableError, lambda: db.create_feature_view("or", 1, either))
+    refused = raised(errors.UnservableError, lambda: db.create_feature_view("or", either, 1))
     assert refused.code == "COLLECT_UNSUPPORTED_ONLINE_FILTER"
 
 

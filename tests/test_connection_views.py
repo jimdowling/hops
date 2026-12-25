@@ -70,11 +70,11 @@ class TestCreate:
         accounts, tx = tables()
 
         fv = connection.create_feature_view(
-            "accounts", 2, query(accounts, tx), inference_helper_columns=["balance"]
+            "accounts", query(accounts, tx), 2, inference_helper_columns=["balance"]
         )
 
         assert isinstance(fv, hops.FeatureView) and fv.connection is connection
-        assert (fv.name, fv.version, fv.inference_helper_columns) == ("accounts", 2, ("balance",))
+        assert (fv.name, fv.version, fv.inference_helper_columns) == ("accounts", 2, ["balance"])
         assert server.requests == []
         server.found({"plan": "gold"})
         server.reply('{"data": [{"count": 3, "amount_sum": 75}]}')
@@ -93,28 +93,28 @@ class TestCreate:
 
         fv = server.connection().create_feature_view(
             "accounts",
-            1,
             query(accounts, tx),
+            1,
             labels=["plan"],
             training_helper_columns=["balance"],
             description="per account",
         )
 
-        assert (fv.labels, fv.training_helper_columns) == (("plan",), ("balance",))
+        assert (fv.labels, fv.training_helper_columns) == (["plan"], ["balance"])
         assert fv.description == "per account"
         with pytest.raises(FeatureViewError, match="not a feature"):
-            server.connection().create_feature_view("x", 1, query(accounts, tx), labels=["no"])
+            server.connection().create_feature_view("x", query(accounts, tx), 1, labels=["no"])
 
     def test_a_view_that_cannot_be_served_is_refused_when_it_is_made(self, server):
         _, tx = tables()
 
         with pytest.raises(errors.UnservableError, match="string column category"):
-            server.connection().create_feature_view("food", 1, by_text(tx))
+            server.connection().create_feature_view("food", by_text(tx), 1)
 
     def test_a_view_for_offline_reads_is_made_and_refuses_its_first_online_read(self, server):
         _, tx = tables()
 
-        fv = server.connection().create_feature_view("food", 1, by_text(tx), online=False)
+        fv = server.connection().create_feature_view("food", by_text(tx), 1, online=False)
 
         with pytest.raises(errors.StringFilterOnlineError):
             fv.get_feature_vector({"account_id": 1})
@@ -125,7 +125,7 @@ class TestSave:
     def view(self):
         accounts, tx = tables()
         return hops.FeatureView(
-            "accounts", 3, query(accounts, tx), inference_helper_columns=["balance"]
+            "accounts", query(accounts, tx), 3, inference_helper_columns=["balance"]
         )
 
     def test_the_file_is_the_json_of_the_view(self, tmp_path):
@@ -135,7 +135,7 @@ class TestSave:
         fv.save(path)
 
         document = json.loads(path.read_text(encoding="utf-8"))
-        assert document == fv.to_dict() and document["formatVersion"] == 2
+        assert document == fv.to_dict() and document["formatVersion"] == 3
         assert hops.FeatureView.from_dict(document).to_dict() == fv.to_dict()
         assert os.listdir(tmp_path) == ["accounts.json"]
 
@@ -167,7 +167,7 @@ class TestLoad:
     def saved(self, tmp_path):
         accounts, tx = tables()
         fv = hops.FeatureView(
-            "accounts", 3, query(accounts, tx), inference_helper_columns=["balance"]
+            "accounts", query(accounts, tx), 3, inference_helper_columns=["balance"]
         )
         path = tmp_path / "accounts.json"
         fv.save(path)

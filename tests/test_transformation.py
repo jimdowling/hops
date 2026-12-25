@@ -731,7 +731,10 @@ OUTPUTS = [
         "half": 0.15625,
     },
 ]
-COLUMNS = ["id", "amount", "count", "price", "seen", "active", *OUTPUTS[0]]
+# By first output, and `half`, which reads `ratio`, after the ones that read no
+# output.
+ORDER = ["day", "gross", "ratio", "inactive", "loud", "length", "next_seen", "half"]
+COLUMNS = ["id", "amount", "count", "price", "seen", "active", *ORDER]
 EXPECTED = [
     {name: outputs[name] if name in outputs else row[name] for name in COLUMNS}
     for row, outputs in zip(ROWS, OUTPUTS)
@@ -1172,7 +1175,7 @@ class TestWhatAFunctionIsGiven:
         rows = functions.apply_rows([{"recent": value} for value in collected])
         table = functions.apply_table(pa.table({"recent": collected}))
 
-        assert [list(row.values())[1:] for row in rows] == [[7, 2], [None, 0]]
+        assert [list(row.values())[1:] for row in rows] == [[2, 7], [0, None]]
         assert rows == table.to_pylist()
         assert (
             CALLS[0]
@@ -1412,9 +1415,9 @@ class TestRequestParameters:
 
         # `amount` is dropped.
         assert [list(row.values()) for row in rows] == [
-            [1, 2.5, 20.0, "2.50", 4],
-            [2, None, None, "none", 4],
-            [3, 0.3, 60.0, "0.30", 4],
+            [1, 2.5, "2.50", 20.0, 4],
+            [2, None, "none", None, 4],
+            [3, 0.3, "0.30", 60.0, 4],
         ]
         assert list(rows[0]) == functions.columns(["id", "amount"])
         assert functions.request_parameters == ("budget",)
@@ -1462,7 +1465,7 @@ class TestRequestParameters:
         )
 
         names = (
-            ["id", "share", "scaled", "label", "length"] if transform else ["id", "amount", "share"]
+            ["id", "share", "label", "scaled", "length"] if transform else ["id", "amount", "share"]
         )
         assert list(rows[0]) == functions.columns(["id", "amount"], transform=transform) == names
         assert ("scaled", 1) in CALLS if transform else CALLS == [("share", 1)]
@@ -1586,7 +1589,7 @@ class TestRequestParameters:
         )
 
         # A helper column is read and is no column of the result.
-        assert result.column_names == ["id", "share", "scaled", "label", "length"]
+        assert result.column_names == ["id", "share", "label", "scaled", "length"]
         assert result.to_pylist() == rows
         assert functions.request_parameters == ("budget",)
         assert functions.inputs(online=False) == ("budget",)

@@ -5,14 +5,19 @@ that reads feature vectors from RonDB."""
 
 from __future__ import annotations
 
+import asyncio
+import math
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from hops import errors, serving
+from hops._unsupported import refuse
+from hops.transformation import MODEL_DEPENDENT, ON_DEMAND
 
 if TYPE_CHECKING:
     from hops.connection import Connection
-    from hops.sql.model import ResolvedFeature, ResolvedQuery, ServingKey
+    from hops.sql.model import ResolvedQuery, ServingKey
     from hops.transformation import Transformations
 
 VECTOR_TYPES = ("list", "pandas", "polars", "numpy")
@@ -21,14 +26,15 @@ SCAN_TYPES = ("pandas", "list", "polars")
 
 
 class FeatureViewOnline:
-    """Mixed into `FeatureView`, which provides the properties named below.
+    """Mixed into `FeatureView`, which provides the names below.
 
-    A read takes an entry: a dict that gives each required serving key of the
-    view a value (`FeatureView.serving_keys`, under
-    `ServingKey.required_serving_key`). The argument can also be passed as
-    `serving_keys`, its name in hopsworks-api. The key of a table that is
-    joined on a column of the root table outside the root's key may be left
-    out: it is then taken from the root's row.
+    The methods have the names, arguments and results of the feature view of
+    Hopsworks. A read takes `serving_keys`: a dict that gives each required
+    serving key of the view a value (`FeatureView.serving_keys`, under
+    `ServingKey.required_serving_key`). `entry` is an older name of the same
+    argument. The key of a table that is joined on a column of the root table
+    outside the root's key may be left out: it is then taken from the root's
+    row.
 
     The view is compiled into a serving plan by `init_serving`, which
     `Connection.create_feature_view` calls unless told otherwise, or else at
@@ -42,21 +48,28 @@ class FeatureViewOnline:
     The transformation functions of the view are applied to the feature
     vectors it returns. An input of a function is taken from the
     `request_parameters` of the read, then from the vector, then from the
-    entry. An inference helper column that a function reads is read with the
+    passed features that are no feature of a vector, then from the serving
+    keys. An inference helper column that a function reads is read with the
     vector. A model-dependent function that reads a label does not run.
+
+    There is one client. `external`, `force_rest_client` and `n_processes`,
+    which choose clients and processes of Hopsworks, have no effect;
+    `force_sql_client` and `logging_data` raise
+    `hops.errors.NotSupportedError`.
     """
 
     if TYPE_CHECKING:
         connection: Connection | None
         resolved: ResolvedQuery
-        features: tuple[ResolvedFeature, ...]
-        vector_features: tuple[ResolvedFeature, ...]
-        labels: tuple[str, ...]
-        inference_helper_columns: tuple[str, ...]
-        serving_keys: tuple[ServingKey, ...]
+        labels: list[str]
+        inference_helper_columns: list[str]
+        serving_keys: list[ServingKey]
         _transformations: Transformations
 
-    def init_serving(self) -> None:
+        def _vector_names(self) -> list[str]: ...
+        def _bound_functions(self, batch: bool = False) -> Transformations: ...
+
+    def _compile(self) -> None:
         """Compiles the serving plans of the view now. Sends nothing."""
         self._vector_plan()
         self._helper_plan()
@@ -64,12 +77,12 @@ class FeatureViewOnline:
     def _vector_plan(self) -> serving.ServingPlan:
         plan = getattr(self, "_compiled_vector_plan", None)
         if plan is None:
-            read = {feature.name for feature in self.vector_features}
+            read = set(self._vector_names())
             read.update(self._transformations.inputs(online=True))
             plan = serving.compile_plan(
                 self.resolved,
                 self.serving_keys,
-                [feature for feature in self.features if feature.name in read],
+                [feature for feature in self.resolved.features if feature.name in read],
                 self.labels,
             )
             self._compiled_vector_plan = plan
@@ -82,7 +95,7 @@ class FeatureViewOnline:
             plan = serving.compile_plan(
                 self.resolved,
                 self.serving_keys,
-                [feature for feature in self.features if feature.name in helpers],
+                [feature for feature in self.resolved.features if feature.name in helpers],
                 self.labels,
             )
             self._compiled_helper_plan = plan
@@ -97,77 +110,85 @@ class FeatureViewOnline:
             )
         return connection
 
-    def _transform_rows(
+    def _read_vectors(
         self,
-        rows: list[dict[str, Any]],
-        online: bool = True,
-        *,
-        entries: Sequence[Mapping[str, Any]] | None = None,
-        request_parameters: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
-        transform: bool = True,
-        transformation_context: Mapping[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Where transformation functions apply: `rows` are the feature
-        vectors of a read, each a dict of the vector features in order and of
-        the helper columns the functions read, final but for the
-        transformations. What is returned is given to the caller in the return
-        type asked for, with the keys of the first row as the columns.
-
-        A view without functions calls this with the rows alone."""
-        return self._transformations.apply_rows(
-            rows,
-            entries=entries,
-            request_parameters=request_parameters,
-            context=transformation_context,
-            transform=transform,
-            online=online,
-        )
-
-    def _transformed_vectors(
-        self,
-        plan: serving.ServingPlan,
-        rows: list[dict[str, Any]],
         entries: Sequence[Mapping[str, Any]],
+        passed: Sequence[Mapping[str, Any]] | None,
+        allow_missing: bool,
+        timeout: float | None,
         request_parameters: Any,
         transform: bool,
-        transformation_context: Mapping[str, Any] | None,
+        on_demand_features: bool,
+        context: Mapping[str, Any] | None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """The vectors of a read after transformation, and their columns."""
+        plan = self._vector_plan()
+        rows: list[dict[str, Any]] = []
+        if entries:
+            rows = plan.read(
+                self._online_connection(),
+                entries,
+                allow_missing=allow_missing,
+                timeout=timeout,
+                passed=passed,
+            )
         if not len(self._transformations):
-            return self._transform_rows(rows), list(plan.features)
-        rows = self._transform_rows(
+            return rows, list(plan.features)
+        # As in Hopsworks: with the model-dependent features come the
+        # on-demand ones, which they can be computed from.
+        on_demand = on_demand_features or transform
+        functions = self._bound_functions() if transform else self._transformations
+        if passed:
+            entries = [
+                {**entry, **{name: value for name, value in given.items() if name not in row}}
+                for entry, given, row in zip(entries, passed, rows)
+            ]
+        rows = functions.apply_rows(
             rows,
             entries=entries,
             request_parameters=request_parameters,
+            context=context,
             transform=transform,
-            transformation_context=transformation_context,
+            on_demand=on_demand,
         )
-        return rows, self._transformations.columns(plan.features, transform=transform)
+        return rows, functions.columns(plan.features, transform=transform, on_demand=on_demand)
 
     def get_feature_vector(
         self,
-        entry: Mapping[str, Any] | None = None,
-        *,
+        serving_keys: Mapping[str, Any] | None = None,
+        passed_features: Mapping[str, Any] | None = None,
+        external: bool | None = None,
         return_type: str = "list",
         allow_missing: bool = False,
-        timeout: float | None = None,
-        serving_keys: Mapping[str, Any] | None = None,
+        force_rest_client: bool = False,
+        force_sql_client: bool = False,
+        transform: bool | None = True,
+        on_demand_features: bool | None = True,
         request_parameters: Mapping[str, Any] | None = None,
-        transform: bool = True,
         transformation_context: Mapping[str, Any] | None = None,
+        logging_data: bool = False,
+        n_processes: int | None = None,
+        timeout: float | None = None,
+        entry: Mapping[str, Any] | None = None,
     ) -> Any:
         """Reads the feature vector of one entry: the vector features of the
         view in order, without labels and helper columns, and with the
         transformation functions of the view applied: `transformed_features`.
 
+        `passed_features` gives values of features by name. They replace what
+        is read, and a feature that is passed is never missing; a table whose
+        features are all passed is not read and its key can be left out.
+
         `request_parameters` gives the inputs of functions that come with the
         request, by name (`FeatureView.request_parameters`); one with the name
-        of a feature replaces the value that was read. With `transform=False`
-        the model-dependent functions do not run, and the vector holds the
-        features with the on-demand features. `transformation_context` is
-        passed to the functions that have a `context` parameter. A function
-        whose input no source gives, or whose statistics are not fitted,
-        raises `hops.transformation.TransformationError`.
+        of a feature replaces the value that was read or passed. With
+        `transform=False` the model-dependent functions do not run, and the
+        vector holds the features with the on-demand features; with
+        `on_demand_features=False` as well it holds the features alone.
+        `transformation_context` is passed to the functions that have a
+        `context` parameter. A function whose input no source gives, or whose
+        statistics are not fitted, raises
+        `hops.transformation.TransformationError`.
 
         `return_type` is `"list"` for the values, `"numpy"` for an array of
         them (of numbers when NumPy holds every value exactly as one, of
@@ -189,33 +210,44 @@ class FeatureViewOnline:
         return type come after the last answer and are not bounded. Without it
         each request has the connection's timeout.
         """
+        refuse("get_feature_vector", force_sql_client=force_sql_client, logging_data=logging_data)
         _check(return_type, VECTOR_TYPES)
-        plan = self._vector_plan()
-        entries = [_alias(entry, serving_keys)]
-        rows = plan.read(
-            self._online_connection(), entries, allow_missing=allow_missing, timeout=timeout
-        )
-        rows, names = self._transformed_vectors(
-            plan, rows, entries, request_parameters, transform, transformation_context
+        given = _alias(serving_keys, entry, "get_feature_vector", optional=bool(passed_features))
+        rows, names = self._read_vectors(
+            [given or {}],
+            [passed_features] if passed_features else None,
+            allow_missing,
+            timeout,
+            request_parameters,
+            bool(transform),
+            bool(on_demand_features),
+            transformation_context,
         )
         return _vectors(rows, names, return_type, batch=False)
 
     def get_feature_vectors(
         self,
-        entries: Sequence[Mapping[str, Any]] | None = None,
-        *,
+        serving_keys: Sequence[Mapping[str, Any]] | None = None,
+        passed_features: Sequence[Mapping[str, Any] | None] | None = None,
+        external: bool | None = None,
         return_type: str = "list",
         allow_missing: bool = False,
-        timeout: float | None = None,
-        serving_keys: Sequence[Mapping[str, Any]] | None = None,
+        force_rest_client: bool = False,
+        force_sql_client: bool = False,
+        transform: bool | None = True,
+        on_demand_features: bool | None = True,
         request_parameters: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
-        transform: bool = True,
         transformation_context: Mapping[str, Any] | None = None,
+        logging_data: bool = False,
+        n_processes: int | None = None,
+        timeout: float | None = None,
+        entry: Sequence[Mapping[str, Any]] | None = None,
     ) -> Any:
         """Reads one feature vector per entry, in the order of the entries: a
         list of lists, a two-dimensional array, or a DataFrame with a row per
         entry. The arguments are those of `get_feature_vector`, and the
         aggregation windows of all entries end at one instant.
+        `passed_features` is a list with a dict or None for each entry.
         `request_parameters` is one dict for every entry or a list with one
         for each.
 
@@ -226,54 +258,79 @@ class FeatureViewOnline:
         mode once for each, and one in pandas mode once for each with Series
         of one value, as in Hopsworks.
         """
+        refuse("get_feature_vectors", force_sql_client=force_sql_client, logging_data=logging_data)
         _check(return_type, VECTOR_TYPES)
-        plan = self._vector_plan()
-        entries = list(_alias(entries, serving_keys))
-        rows: list[dict[str, Any]] = []
-        if entries:
-            rows = plan.read(
-                self._online_connection(), entries, allow_missing=allow_missing, timeout=timeout
+        given = _alias(serving_keys, entry, "get_feature_vectors", optional=bool(passed_features))
+        passed = [each or {} for each in passed_features] if passed_features else None
+        entries = [{} for _ in passed or ()] if given is None else list(given)
+        if passed is not None and len(passed) != len(entries):
+            raise errors.EntryError(
+                f"passed_features has one dict for each entry: {len(passed)} were given for "
+                f"{len(entries)} entries"
             )
-        rows, names = self._transformed_vectors(
-            plan, rows, entries, request_parameters, transform, transformation_context
+        rows, names = self._read_vectors(
+            entries,
+            passed,
+            allow_missing,
+            timeout,
+            request_parameters,
+            bool(transform),
+            bool(on_demand_features),
+            transformation_context,
         )
         return _vectors(rows, names, return_type, batch=True)
 
+    async def get_feature_vector_async(self, **kwargs: Any) -> Any:
+        """`get_feature_vector` in a thread, so that the event loop goes on
+        while it waits for the server."""
+        return await asyncio.to_thread(self.get_feature_vector, **kwargs)
+
+    async def get_feature_vectors_async(self, **kwargs: Any) -> Any:
+        """`get_feature_vectors` in a thread: see `get_feature_vector_async`."""
+        return await asyncio.to_thread(self.get_feature_vectors, **kwargs)
+
     def get_inference_helper(
         self,
-        entry: Mapping[str, Any] | None = None,
+        serving_keys: Mapping[str, Any] | None = None,
+        external: bool | None = None,
         return_type: str = "pandas",
+        force_rest_client: bool = False,
+        force_sql_client: bool = False,
+        entry: Mapping[str, Any] | None = None,
         *,
         timeout: float | None = None,
-        serving_keys: Mapping[str, Any] | None = None,
     ) -> Any:
         """Reads the inference helper columns of one entry: a DataFrame of one
         row, or with `return_type="dict"` a dict. A helper whose row does not
         exist is None. `timeout` is that of `get_feature_vector`."""
-        _check(return_type, HELPER_TYPES)
-        plan = self._helper_plan()
-        rows = plan.read(
-            self._online_connection(),
-            [_alias(entry, serving_keys)],
-            allow_missing=True,
-            timeout=timeout,
-        )
-        return rows[0] if return_type == "dict" else _frame(rows, plan.features, return_type)
+        refuse("get_inference_helper", force_sql_client=force_sql_client)
+        given = _alias(serving_keys, entry, "get_inference_helper")
+        rows = self._read_helpers([given], return_type, timeout)
+        return rows[0] if return_type == "dict" else rows
 
     def get_inference_helpers(
         self,
-        entries: Sequence[Mapping[str, Any]] | None = None,
+        serving_keys: Sequence[Mapping[str, Any]] | None = None,
+        external: bool | None = None,
         return_type: str = "pandas",
+        force_sql_client: bool = False,
+        force_rest_client: bool = False,
+        entry: Sequence[Mapping[str, Any]] | None = None,
         *,
         timeout: float | None = None,
-        serving_keys: Sequence[Mapping[str, Any]] | None = None,
     ) -> Any:
         """Reads the inference helper columns of each entry: a DataFrame with a
         row per entry, or with `return_type="dict"` a list of dicts. `timeout`
         is that of `get_feature_vector`."""
+        refuse("get_inference_helpers", force_sql_client=force_sql_client)
+        given = _alias(serving_keys, entry, "get_inference_helpers")
+        return self._read_helpers(list(given), return_type, timeout)
+
+    def _read_helpers(
+        self, entries: list[Mapping[str, Any]], return_type: str, timeout: float | None
+    ) -> Any:
         _check(return_type, HELPER_TYPES)
         plan = self._helper_plan()
-        entries = list(_alias(entries, serving_keys))
         rows: list[dict[str, Any]] = []
         if entries:
             rows = plan.read(
@@ -281,14 +338,164 @@ class FeatureViewOnline:
             )
         return rows if return_type == "dict" else _frame(rows, plan.features, return_type)
 
+    # Functions on data the caller has.
+
+    def compute_on_demand_features(
+        self,
+        feature_vector: Any = None,
+        request_parameters: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        transformation_context: Mapping[str, Any] | None = None,
+        return_type: str | None = None,
+        n_processes: int | None = None,
+    ) -> Any:
+        """Computes the on-demand features of feature vectors that were read
+        with `transform=False` and `on_demand_features=False`, and returns the
+        vectors with them.
+
+        `feature_vector` is one vector, a list of vectors, or a DataFrame, and
+        None for a view whose features are all on-demand. The result has the
+        same form unless `return_type` says otherwise; that of a single vector
+        is a single vector."""
+        if not self._transformations.on_demand_functions:
+            warnings.warn(
+                "Feature view does not have any on-demand features. Returning input feature "
+                "vectors.",
+                stacklevel=2,
+            )
+            return feature_vector
+        if feature_vector is None:
+            several = isinstance(request_parameters, Sequence)
+            rows: list[dict[str, Any]] = [{} for _ in request_parameters] if several else [{}]
+            form, names = "list", []
+        else:
+            names = self._vector_names()
+            rows, form, names = _rows_of(feature_vector, names)
+        return self._computed(
+            self._transformations,
+            rows,
+            names,
+            return_type or form,
+            request_parameters=request_parameters,
+            context=transformation_context,
+            transform=False,
+        )
+
+    def transform(
+        self,
+        feature_vector: Any,
+        external: bool | None = None,
+        transformation_context: Mapping[str, Any] | None = None,
+        return_type: str | None = None,
+        n_processes: int | None = None,
+    ) -> Any:
+        """Applies the model-dependent functions to feature vectors that were
+        read with `transform=False`: they hold the on-demand features. See
+        `compute_on_demand_features` for their form."""
+        if not self._transformations.transformation_functions:
+            warnings.warn(
+                "Feature view does not have any attached model-dependent transformations. "
+                "Returning input feature vectors.",
+                stacklevel=2,
+            )
+            return feature_vector
+        names = self._transformations.columns(self._vector_names(), transform=False)
+        rows, form, names = _rows_of(feature_vector, names)
+        return self._computed(
+            self._bound_functions(),
+            rows,
+            names,
+            return_type or form,
+            context=transformation_context,
+            on_demand=False,
+        )
+
+    @staticmethod
+    def _computed(
+        functions: Transformations,
+        rows: list[dict[str, Any]],
+        names: list[str],
+        return_type: str,
+        *,
+        context: Mapping[str, Any] | None,
+        request_parameters: Any = None,
+        transform: bool = True,
+        on_demand: bool = True,
+    ) -> Any:
+        _check(return_type, VECTOR_TYPES)
+        rows = functions.apply_rows(
+            rows,
+            request_parameters=request_parameters,
+            context=context,
+            transform=transform,
+            on_demand=on_demand,
+        )
+        columns = functions.columns(names, transform=transform, on_demand=on_demand)
+        return _vectors(rows, columns, return_type, batch=len(rows) != 1)
+
+    def execute_odts(
+        self,
+        data: Any,
+        online: bool | None = None,
+        transformation_context: Mapping[str, Any] | None = None,
+        request_parameters: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        n_processes: int | None = None,
+    ) -> Any:
+        """Applies the on-demand functions to `data`, for testing them: a dict,
+        a list of dicts or a DataFrame with the inputs of the functions. What
+        is returned is of the same type, with the outputs added and the
+        dropped features left out. `online` chooses the form of a function in
+        default mode; without it dicts are online data and DataFrames are not.
+        """
+        return self._execute(
+            self._transformations,
+            ON_DEMAND,
+            data,
+            online,
+            transformation_context,
+            request_parameters,
+        )
+
+    def execute_mdts(
+        self,
+        data: Any,
+        online: bool | None = None,
+        transformation_context: Mapping[str, Any] | None = None,
+        request_parameters: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        n_processes: int | None = None,
+    ) -> Any:
+        """Applies the model-dependent functions to `data`, with the statistics
+        that a read has: see `execute_odts`."""
+        return self._execute(
+            self._bound_functions(),
+            MODEL_DEPENDENT,
+            data,
+            online,
+            transformation_context,
+            request_parameters,
+        )
+
+    @staticmethod
+    def _execute(
+        functions: Transformations,
+        kind: str,
+        data: Any,
+        online: bool | None,
+        context: Mapping[str, Any] | None,
+        request_parameters: Any,
+    ) -> Any:
+        if online is None:
+            online = isinstance(data, (Mapping, list))
+        return functions.execute(
+            kind, data, online=online, context=context, request_parameters=request_parameters
+        )
+
     def scan_vectors(
         self,
-        entry: Mapping[str, Any] | None = None,
+        serving_keys: Mapping[str, Any] | None = None,
         limit: int | None = None,
         return_type: str = "pandas",
         *,
         timeout: float | None = None,
-        serving_keys: Mapping[str, Any] | None = None,
     ) -> Any:
         """Reads the most recent rows of one entity, as a DataFrame or with
         `return_type="list"` as a list of dicts.
@@ -302,7 +509,7 @@ class FeatureViewOnline:
         rows of the entity as feature vectors, newest first, read with the
         connection of the table.
 
-        The entry gives the entity key: the primary key without the order
+        `serving_keys` gives the entity key: the primary key without the order
         column. `timeout`, in seconds, bounds the request in place of the
         connection's timeout. The rows are as they are stored: transformation
         functions are not applied. Raises `FeatureViewError` for a view of
@@ -314,20 +521,67 @@ class FeatureViewOnline:
             self.serving_keys,
             self.vector_features,
             self._online_connection(),
-            _alias(entry, serving_keys),
+            _alias(serving_keys, None, "scan_vectors"),
             limit,
             timeout,
         )
         return rows if return_type == "list" else _frame(rows, names, return_type)
 
 
-def _alias(entry: Any, serving_keys: Any) -> Any:
-    if entry is not None and serving_keys is not None:
-        raise TypeError("entry and serving_keys are two names of one argument: give one")
-    given = entry if entry is not None else serving_keys
-    if given is None:
-        raise TypeError("an entry is required: the values of the serving keys")
-    return given
+def _alias(serving_keys: Any, entry: Any, method: str, optional: bool = False) -> Any:
+    """Ported from FeatureView._resolve_serving_keys."""
+    if entry is not None:
+        if serving_keys is not None:
+            raise TypeError(
+                f"{method}() received both serving_keys and entry, which name the same argument"
+            )
+        warnings.warn(
+            f"`entry` is deprecated in {method}(). Use `serving_keys` instead; it takes the same "
+            "value.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        serving_keys = entry
+    if serving_keys is None and not optional:
+        raise TypeError(f"{method}() needs serving_keys: the values of the serving keys")
+    return serving_keys
+
+
+def _rows_of(data: Any, names: Sequence[str]) -> tuple[list[dict[str, Any]], str, list[str]]:
+    """Feature vectors as dicts, the return type that has their form, and the
+    names of their features. A DataFrame names its columns itself.
+    Ported from VectorServer._check_feature_vectors_type_and_convert_to_dict."""
+    module = type(data).__module__.partition(".")[0]
+    if module == "pandas":
+        rows = [
+            {name: None if _is_nan(value) else value for name, value in row.items()}
+            for row in data.to_dict(orient="records")
+        ]
+        return rows, "pandas", list(data.columns)
+    if module == "polars":
+        return data.to_dicts(), "polars", list(data.columns)
+    if module == "numpy":
+        data = data.tolist()
+    if not isinstance(data, (list, tuple)):
+        raise errors.FeatureViewError(
+            "a feature vector is a list of values, a list of such lists, or a DataFrame, not "
+            f"{type(data).__name__}"
+        )
+    several = bool(data) and all(isinstance(each, (list, tuple)) for each in data)
+    vectors = data if several else [data]
+    for vector in vectors:
+        if len(vector) != len(names):
+            raise errors.FeatureViewError(
+                f"a feature vector has {len(vector)} values where the features are {list(names)}"
+            )
+    return [dict(zip(names, vector)) for vector in vectors], "list", list(names)
+
+
+def _is_nan(value: Any) -> bool:
+    # NaN, NaT and pandas.NA: what a DataFrame has for a missing value.
+    return type(value).__name__ in ("NaTType", "NAType") or (
+        isinstance(value, float) and math.isnan(value)
+    )
 
 
 def _check(return_type: str, allowed: Sequence[str]) -> None:

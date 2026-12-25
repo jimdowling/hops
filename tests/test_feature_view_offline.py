@@ -10,7 +10,6 @@ from decimal import Decimal
 import pandas as pd
 import polars as pl
 import pyarrow as pa
-import pyarrow.compute as pc
 import pytest
 
 from hops import FeatureView
@@ -135,7 +134,7 @@ def view(**roles):
     roles.setdefault("labels", ["is_fraud"])
     roles.setdefault("inference_helper_columns", ["reviewer"])
     roles.setdefault("training_helper_columns", ["updated"])
-    return FeatureView("fraud", 1, query, **roles)
+    return FeatureView("fraud", query, 1, **roles)
 
 
 def records(frame):
@@ -159,7 +158,7 @@ class TestBatchQuery:
         )
 
     def test_for_spark_it_is_the_rank_form(self):
-        statement = view().get_batch_query("spark", start_time=hour(3), end_time=hour(9))
+        statement = view().get_batch_query(dialect="spark", start_time=hour(3), end_time=hour(9))
 
         assert statement.startswith(
             "WITH right_fg0 AS (SELECT *\nFROM (SELECT `fg0`.`case_id` `case_id`"
@@ -205,13 +204,13 @@ class TestBatchData:
 
     def test_return_types(self):
         fv, offline = view(), lake()
-        as_arrow = fv.get_batch_data(offline=offline, return_type="arrow")
-        as_polars = fv.get_batch_data(offline=offline, return_type="polars")
+        as_arrow = fv.get_batch_data(offline=offline, dataframe_type="arrow")
+        as_polars = fv.get_batch_data(offline=offline, dataframe_type="polars")
 
         assert isinstance(as_arrow, pa.Table) and as_arrow.num_rows == 39
         assert isinstance(as_polars, pl.DataFrame) and as_polars.columns == as_arrow.column_names
-        with pytest.raises(ValueError, match="unknown return type 'numpy'"):
-            fv.get_batch_data(offline=offline, return_type="numpy")
+        with pytest.raises(ValueError, match="unknown dataframe type 'table'"):
+            fv.get_batch_data(offline=offline, dataframe_type="table")
 
     def test_a_view_that_aggregates_with_a_window(self):
         now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -253,7 +252,9 @@ class TestBatchData:
             ),
             on=["user_id"],
         )
-        result = FeatureView("spend", 1, query).get_batch_data(offline=offline, return_type="arrow")
+        result = FeatureView("spend", query, 1).get_batch_data(
+            offline=offline, dataframe_type="arrow"
+        )
 
         assert sorted(result.to_pylist(), key=lambda row: row["user_id"]) == [
             {"user_id": 1, "tier": 1, "amount_sum": Decimal("12.00"), "count": 2},
@@ -275,14 +276,14 @@ class TestTrainingData:
 
     def test_bounds(self):
         features, labels = view().training_data(
-            hour(1), hour(4), offline=lake(), return_type="arrow"
+            hour(1), hour(4), offline=lake(), dataframe_type="arrow"
         )
 
         assert sorted(features.column("case_id").to_pylist()) == [1, 2, 3]
         assert labels.num_rows == 3
 
     def test_a_view_without_labels(self):
-        features, labels = view(labels=[]).training_data(offline=lake(), return_type="arrow")
+        features, labels = view(labels=[]).training_data(offline=lake(), dataframe_type="arrow")
 
         assert labels is None
         assert features.column_names == ["case_id", "amount", "is_fraud", "tier", "country"]
@@ -302,7 +303,7 @@ def ids(part):
 class TestSplits:
     def test_sizes_and_no_row_in_two_parts(self):
         x_train, x_test, y_train, y_test = view().train_test_split(
-            0.25, offline=lake(), seed=7, return_type="arrow"
+            0.25, offline=lake(), seed=7, dataframe_type="arrow"
         )
 
         # A quarter of 39 rows is 9.75: ten rows.
@@ -313,7 +314,7 @@ class TestSplits:
 
     def test_labels_stay_with_their_rows(self):
         x_train, x_test, y_train, y_test = view().train_test_split(
-            0.5, offline=lake(), seed=1, return_type="arrow"
+            0.5, offline=lake(), seed=1, dataframe_type="arrow"
         )
 
         for features, labels in ((x_train, y_train), (x_test, y_test)):
@@ -323,9 +324,9 @@ class TestSplits:
 
     def test_a_seed_gives_the_same_parts_whatever_order_the_rows_come_in(self):
         fv = view()
-        first = fv.train_test_split(0.3, offline=lake(), seed=42, return_type="arrow")
-        again = fv.train_test_split(0.3, offline=lake(shuffled=5), seed=42, return_type="arrow")
-        other = fv.train_test_split(0.3, offline=lake(), seed=43, return_type="arrow")
+        first = fv.train_test_split(0.3, offline=lake(), seed=42, dataframe_type="arrow")
+        again = fv.train_test_split(0.3, offline=lake(shuffled=5), seed=42, dataframe_type="arrow")
+        other = fv.train_test_split(0.3, offline=lake(), seed=43, dataframe_type="arrow")
 
         assert [part.to_pylist() for part in first] == [part.to_pylist() for part in again]
         assert ids(first[1]) != ids(other[1])
@@ -333,14 +334,14 @@ class TestSplits:
         assert ids(first[0]) != sorted(ids(first[0]))
 
     def test_without_a_seed_the_parts_are_still_a_partition(self):
-        x_train, x_test, _, _ = view().train_test_split(0.2, offline=lake(), return_type="arrow")
+        x_train, x_test, _, _ = view().train_test_split(0.2, offline=lake(), dataframe_type="arrow")
 
         assert x_test.num_rows == 8
         assert sorted(ids(x_train) + ids(x_test)) == sorted(EXPECTED)
 
     def test_three_parts(self):
         parts = view().train_validation_test_split(
-            0.2, 0.1, offline=lake(), seed=3, start_time=hour(1), end_time=hour(31)
+            0.2, 0.1, offline=lake(), seed=3, train_start=hour(1), test_end=hour(31)
         )
         x_train, x_val, x_test = parts[:3]
 
@@ -352,10 +353,10 @@ class TestSplits:
     def test_three_parts_are_the_same_for_a_seed(self):
         fv = view()
         first = fv.train_validation_test_split(
-            0.2, 0.2, offline=lake(), seed=9, return_type="arrow"
+            0.2, 0.2, offline=lake(), seed=9, dataframe_type="arrow"
         )
         again = fv.train_validation_test_split(
-            0.2, 0.2, offline=lake(shuffled=1), seed=9, return_type="arrow"
+            0.2, 0.2, offline=lake(shuffled=1), seed=9, dataframe_type="arrow"
         )
 
         assert [part.to_pylist() for part in first] == [part.to_pylist() for part in again]
@@ -368,11 +369,11 @@ class TestSplits:
             ["user_id", "ts"],
             event_time="ts",
         )
-        plain = FeatureView("recent", 1, events.select(["v"]).collect(1))
+        plain = FeatureView("recent", events.select(["v"]).collect(1), 1)
         tied = FeatureView(
             "recent",
-            1,
             cases.select(["reviewer"]).join(events.select(["v"]).collect(1), on=["user_id"]),
+            1,
         )
         item = pa.struct([("ts", pa.timestamp("us")), ("v", pa.int32())])
         collected = [[{"ts": hour(n), "v": n}] for n in range(8)]
@@ -392,7 +393,9 @@ class TestSplits:
 
         for fv, more in ((plain, {}), (tied, {"reviewer": ["r0"] * 8})):
             parts = [
-                fv.train_test_split(0.5, offline=Rows(order, **more), seed=7, return_type="arrow")
+                fv.train_test_split(
+                    0.5, offline=Rows(order, **more), seed=7, dataframe_type="arrow"
+                )
                 for order in (range(8), reversed(range(8)), [3, 0, 7, 5, 1, 6, 2, 4])
             ]
 
@@ -404,11 +407,11 @@ class TestSplits:
 
     @pytest.mark.parametrize("size", [0, 1, 1.5, -0.1, True, "half"])
     def test_a_size_is_a_share(self, size):
-        with pytest.raises(ValueError, match="share between 0 and 1"):
+        with pytest.raises(ValueError, match="should be between 0 and 1"):
             view().train_test_split(size, offline=lake())
 
     def test_the_sizes_have_to_leave_rows_to_train_on(self):
-        with pytest.raises(ValueError, match="leave no rows to train on"):
+        with pytest.raises(ValueError, match="Invalid split input"):
             view().train_validation_test_split(0.5, 0.5, offline=lake())
 
     def test_collected_features_are_split_too(self):
@@ -435,9 +438,9 @@ class TestSplits:
         query = users.select(["user_id", "tier"]).join(
             events.select(["v"]).collect(2), on=["user_id"]
         )
-        fv = FeatureView("recent", 1, query, labels=["tier"])
+        fv = FeatureView("recent", query, 1, labels=["tier"])
         x_train, x_test, y_train, y_test = fv.train_test_split(
-            0.3, offline=offline, seed=1, return_type="arrow"
+            0.3, offline=offline, seed=1, dataframe_type="arrow"
         )
 
         assert (x_train.num_rows, x_test.num_rows) == (7, 3)
@@ -448,54 +451,3 @@ class TestSplits:
         for row in [*x_train.to_pylist(), *x_test.to_pylist()]:
             user = row["user_id"]
             assert [item["v"] for item in row["events_collect"]] == [user + 20, user + 10]
-
-
-class TestTransformationHook:
-    """Transformation functions are applied in `_transform_table`; until they
-    exist it returns what it is given."""
-
-    class Scaled(FeatureView):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.seen = []
-
-        def _transform_table(self, table_, online=False):
-            self.seen.append((table_.num_rows, online))
-            doubled = pc.multiply(table_.column("amount"), 2)
-            return table_.set_column(table_.column_names.index("amount"), "amount", doubled)
-
-    def scaled(self):
-        query = cases.select(["case_id", "amount", "is_fraud"])
-        return self.Scaled("scaled", 1, query, labels=["is_fraud"])
-
-    def test_it_returns_its_input(self):
-        given = pa.table({"a": [1]})
-
-        assert view()._transform_table(given) is given
-        assert view()._transform_table(given, online=True) is given
-
-    def test_batch_data_passes_through_it(self):
-        fv = self.scaled()
-        frame = fv.get_batch_data(offline=lake())
-
-        assert fv.seen == [(39, False)]
-        assert dict(zip(frame["case_id"], frame["amount"]))[5] == 110
-
-    def test_training_data_passes_through_it_with_its_labels(self):
-        fv = self.scaled()
-        features, labels = fv.training_data(offline=lake(), return_type="arrow")
-
-        assert fv.seen == [(39, False)]
-        assert (
-            dict(
-                zip(features.column("case_id").to_pylist(), features.column("amount").to_pylist())
-            )[2]
-            == 40
-        )
-        assert labels.column_names == ["is_fraud"]
-
-    def test_each_part_of_a_split_passes_through_it_in_order(self):
-        fv = self.scaled()
-        fv.train_validation_test_split(0.2, 0.1, offline=lake(), seed=1)
-
-        assert fv.seen == [(27, False), (8, False), (4, False)]

@@ -1,0 +1,2150 @@
+{
+ "source": "hopsworks-api 3655c4010db7372e1523c4c3909eaa005cc4760a, python/hsfs",
+ "classes": {
+  "FeatureView": {
+   "add_keywords": {
+    "parameters": [
+     [
+      "keywords"
+     ]
+    ]
+   },
+   "add_tag": {
+    "parameters": [
+     [
+      "name"
+     ],
+     [
+      "value"
+     ]
+    ]
+   },
+   "add_training_dataset_keywords": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "keywords"
+     ]
+    ]
+   },
+   "add_training_dataset_tag": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "name"
+     ],
+     [
+      "value"
+     ]
+    ]
+   },
+   "clean": {
+    "parameters": [
+     [
+      "feature_store_id"
+     ],
+     [
+      "feature_view_name"
+     ],
+     [
+      "feature_view_version"
+     ],
+     [
+      "force",
+      "False"
+     ]
+    ]
+   },
+   "compute_on_demand_features": {
+    "parameters": [
+     [
+      "feature_vector",
+      "None"
+     ],
+     [
+      "request_parameters",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "return_type",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ]
+    ]
+   },
+   "create_alert": {
+    "parameters": [
+     [
+      "receiver"
+     ],
+     [
+      "status"
+     ],
+     [
+      "severity"
+     ]
+    ]
+   },
+   "create_feature_logger": {
+    "parameters": []
+   },
+   "create_feature_monitoring": {
+    "parameters": [
+     [
+      "name"
+     ],
+     [
+      "description",
+      "None"
+     ],
+     [
+      "start_date_time",
+      "None"
+     ],
+     [
+      "end_date_time",
+      "None"
+     ],
+     [
+      "cron_expression",
+      "'0 0 12 ? * * *'"
+     ],
+     [
+      "event_time",
+      "None"
+     ]
+    ]
+   },
+   "create_model_monitoring": {
+    "parameters": [
+     [
+      "name"
+     ],
+     [
+      "model_name"
+     ],
+     [
+      "model_version"
+     ],
+     [
+      "description",
+      "None"
+     ],
+     [
+      "start_date_time",
+      "None"
+     ],
+     [
+      "end_date_time",
+      "None"
+     ],
+     [
+      "cron_expression",
+      "'0 0 12 ? * * *'"
+     ]
+    ]
+   },
+   "create_scheduled_statistics": {
+    "parameters": [
+     [
+      "name"
+     ],
+     [
+      "feature_names",
+      "None"
+     ],
+     [
+      "description",
+      "None"
+     ],
+     [
+      "start_date_time",
+      "None"
+     ],
+     [
+      "end_date_time",
+      "None"
+     ],
+     [
+      "cron_expression",
+      "'0 0 12 ? * * *'"
+     ],
+     [
+      "event_time",
+      "None"
+     ]
+    ]
+   },
+   "create_train_test_split": {
+    "parameters": [
+     [
+      "test_size",
+      "None"
+     ],
+     [
+      "train_start",
+      "''"
+     ],
+     [
+      "train_end",
+      "''"
+     ],
+     [
+      "test_start",
+      "''"
+     ],
+     [
+      "test_end",
+      "''"
+     ],
+     [
+      "storage_connector",
+      "None"
+     ],
+     [
+      "location",
+      "''"
+     ],
+     [
+      "description",
+      "''"
+     ],
+     [
+      "extra_filter",
+      "None"
+     ],
+     [
+      "data_format",
+      "'parquet'"
+     ],
+     [
+      "coalesce",
+      "False"
+     ],
+     [
+      "seed",
+      "None"
+     ],
+     [
+      "statistics_config",
+      "None"
+     ],
+     [
+      "write_options",
+      "None"
+     ],
+     [
+      "spine",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "data_source",
+      "None"
+     ],
+     [
+      "tags",
+      "None"
+     ],
+     [
+      "lookback",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "create_train_validation_test_split": {
+    "parameters": [
+     [
+      "validation_size",
+      "None"
+     ],
+     [
+      "test_size",
+      "None"
+     ],
+     [
+      "train_start",
+      "''"
+     ],
+     [
+      "train_end",
+      "''"
+     ],
+     [
+      "validation_start",
+      "''"
+     ],
+     [
+      "validation_end",
+      "''"
+     ],
+     [
+      "test_start",
+      "''"
+     ],
+     [
+      "test_end",
+      "''"
+     ],
+     [
+      "storage_connector",
+      "None"
+     ],
+     [
+      "location",
+      "''"
+     ],
+     [
+      "description",
+      "''"
+     ],
+     [
+      "extra_filter",
+      "None"
+     ],
+     [
+      "data_format",
+      "'parquet'"
+     ],
+     [
+      "coalesce",
+      "False"
+     ],
+     [
+      "seed",
+      "None"
+     ],
+     [
+      "statistics_config",
+      "None"
+     ],
+     [
+      "write_options",
+      "None"
+     ],
+     [
+      "spine",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "data_source",
+      "None"
+     ],
+     [
+      "tags",
+      "None"
+     ],
+     [
+      "lookback",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "create_training_data": {
+    "parameters": [
+     [
+      "start_time",
+      "''"
+     ],
+     [
+      "end_time",
+      "''"
+     ],
+     [
+      "storage_connector",
+      "None"
+     ],
+     [
+      "location",
+      "''"
+     ],
+     [
+      "description",
+      "''"
+     ],
+     [
+      "extra_filter",
+      "None"
+     ],
+     [
+      "data_format",
+      "'parquet'"
+     ],
+     [
+      "coalesce",
+      "False"
+     ],
+     [
+      "seed",
+      "None"
+     ],
+     [
+      "statistics_config",
+      "None"
+     ],
+     [
+      "write_options",
+      "None"
+     ],
+     [
+      "spine",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "data_source",
+      "None"
+     ],
+     [
+      "tags",
+      "None"
+     ],
+     [
+      "lookback",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "delete": {
+    "parameters": [
+     [
+      "force",
+      "False"
+     ]
+    ]
+   },
+   "delete_all_training_datasets": {
+    "parameters": []
+   },
+   "delete_keyword": {
+    "parameters": [
+     [
+      "keyword"
+     ]
+    ]
+   },
+   "delete_log": {
+    "parameters": [
+     [
+      "transformed",
+      "None"
+     ],
+     [
+      "transport",
+      "None"
+     ]
+    ]
+   },
+   "delete_tag": {
+    "parameters": [
+     [
+      "name"
+     ]
+    ]
+   },
+   "delete_training_dataset": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ]
+    ]
+   },
+   "delete_training_dataset_keyword": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "keyword"
+     ]
+    ]
+   },
+   "delete_training_dataset_tag": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "name"
+     ]
+    ]
+   },
+   "deploy": {
+    "parameters": [
+     [
+      "name",
+      "None"
+     ],
+     [
+      "description",
+      "None"
+     ],
+     [
+      "training_dataset_version",
+      "None"
+     ],
+     [
+      "passed_features",
+      "None"
+     ],
+     [
+      "schema",
+      "None"
+     ],
+     [
+      "script_file",
+      "None"
+     ],
+     [
+      "resources",
+      "None"
+     ],
+     [
+      "scaling_configuration",
+      "None"
+     ],
+     [
+      "environment",
+      "None"
+     ],
+     [
+      "env_vars",
+      "None"
+     ],
+     [
+      "tags",
+      "None"
+     ],
+     [
+      "feature_logging",
+      "None"
+     ],
+     [
+      "tracing",
+      "None"
+     ]
+    ]
+   },
+   "description": {
+    "property": true,
+    "setter": true
+   },
+   "enable_logging": {
+    "parameters": [
+     [
+      "extra_log_columns",
+      "None"
+     ],
+     [
+      "materialization_interval",
+      "None"
+     ],
+     [
+      "transport",
+      "None"
+     ]
+    ]
+   },
+   "execute_mdts": {
+    "parameters": [
+     [
+      "data"
+     ],
+     [
+      "online",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "request_parameters",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ]
+    ]
+   },
+   "execute_odts": {
+    "parameters": [
+     [
+      "data"
+     ],
+     [
+      "online",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "request_parameters",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ]
+    ]
+   },
+   "feature_logging": {
+    "property": true
+   },
+   "feature_store_name": {
+    "property": true
+   },
+   "features": {
+    "property": true
+   },
+   "featurestore_id": {
+    "property": true,
+    "setter": true
+   },
+   "find_neighbors": {
+    "parameters": [
+     [
+      "embedding"
+     ],
+     [
+      "feature",
+      "None"
+     ],
+     [
+      "k",
+      "10"
+     ],
+     [
+      "filter",
+      "None"
+     ],
+     [
+      "external",
+      "None"
+     ],
+     [
+      "return_type",
+      "'list'"
+     ]
+    ],
+    "keyword_only": [
+     [
+      "ef_search",
+      "None"
+     ],
+     [
+      "max_distance",
+      "None"
+     ],
+     [
+      "min_score",
+      "None"
+     ],
+     [
+      "rescore",
+      "None"
+     ],
+     [
+      "oversample_factor",
+      "None"
+     ],
+     [
+      "exact",
+      "False"
+     ]
+    ]
+   },
+   "from_response_json": {
+    "parameters": [
+     [
+      "json_dict"
+     ]
+    ]
+   },
+   "get_alert": {
+    "parameters": [
+     [
+      "alert_id"
+     ]
+    ]
+   },
+   "get_alerts": {
+    "parameters": []
+   },
+   "get_batch_data": {
+    "parameters": [
+     [
+      "start_time",
+      "None"
+     ],
+     [
+      "end_time",
+      "None"
+     ],
+     [
+      "read_options",
+      "None"
+     ],
+     [
+      "spine",
+      "None"
+     ],
+     [
+      "primary_key",
+      "None"
+     ],
+     [
+      "event_time",
+      "None"
+     ],
+     [
+      "inference_helper_columns",
+      "False"
+     ],
+     [
+      "dataframe_type",
+      "'default'"
+     ],
+     [
+      "transformed",
+      "True"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "logging_data",
+      "False"
+     ],
+     [
+      "extra_filter",
+      "None"
+     ],
+     [
+      "lookback",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "get_batch_query": {
+    "parameters": [
+     [
+      "start_time",
+      "None"
+     ],
+     [
+      "end_time",
+      "None"
+     ],
+     [
+      "extra_filter",
+      "None"
+     ],
+     [
+      "lookback",
+      "None"
+     ]
+    ]
+   },
+   "get_feature": {
+    "parameters": [
+     [
+      "name"
+     ]
+    ]
+   },
+   "get_feature_monitoring_configs": {
+    "parameters": [
+     [
+      "name",
+      "None"
+     ],
+     [
+      "feature_name",
+      "None"
+     ],
+     [
+      "config_id",
+      "None"
+     ]
+    ]
+   },
+   "get_feature_monitoring_history": {
+    "parameters": [
+     [
+      "config_name",
+      "None"
+     ],
+     [
+      "config_id",
+      "None"
+     ],
+     [
+      "start_time",
+      "None"
+     ],
+     [
+      "end_time",
+      "None"
+     ],
+     [
+      "with_statistics",
+      "True"
+     ]
+    ]
+   },
+   "get_feature_vector": {
+    "parameters": [
+     [
+      "serving_keys",
+      "None"
+     ],
+     [
+      "passed_features",
+      "None"
+     ],
+     [
+      "external",
+      "None"
+     ],
+     [
+      "return_type",
+      "'list'"
+     ],
+     [
+      "allow_missing",
+      "False"
+     ],
+     [
+      "force_rest_client",
+      "False"
+     ],
+     [
+      "force_sql_client",
+      "False"
+     ],
+     [
+      "transform",
+      "True"
+     ],
+     [
+      "on_demand_features",
+      "True"
+     ],
+     [
+      "request_parameters",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "logging_data",
+      "False"
+     ],
+     [
+      "n_processes",
+      "None"
+     ],
+     [
+      "timeout",
+      "None"
+     ],
+     [
+      "entry",
+      "None"
+     ]
+    ]
+   },
+   "get_feature_vector_async": {
+    "parameters": [],
+    "kwargs": true,
+    "async": true
+   },
+   "get_feature_vectors": {
+    "parameters": [
+     [
+      "serving_keys",
+      "None"
+     ],
+     [
+      "passed_features",
+      "None"
+     ],
+     [
+      "external",
+      "None"
+     ],
+     [
+      "return_type",
+      "'list'"
+     ],
+     [
+      "allow_missing",
+      "False"
+     ],
+     [
+      "force_rest_client",
+      "False"
+     ],
+     [
+      "force_sql_client",
+      "False"
+     ],
+     [
+      "transform",
+      "True"
+     ],
+     [
+      "on_demand_features",
+      "True"
+     ],
+     [
+      "request_parameters",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "logging_data",
+      "False"
+     ],
+     [
+      "n_processes",
+      "None"
+     ],
+     [
+      "timeout",
+      "None"
+     ],
+     [
+      "entry",
+      "None"
+     ]
+    ]
+   },
+   "get_feature_vectors_async": {
+    "parameters": [],
+    "kwargs": true,
+    "async": true
+   },
+   "get_inference_helper": {
+    "parameters": [
+     [
+      "serving_keys",
+      "None"
+     ],
+     [
+      "external",
+      "None"
+     ],
+     [
+      "return_type",
+      "'pandas'"
+     ],
+     [
+      "force_rest_client",
+      "False"
+     ],
+     [
+      "force_sql_client",
+      "False"
+     ],
+     [
+      "entry",
+      "None"
+     ]
+    ]
+   },
+   "get_inference_helpers": {
+    "parameters": [
+     [
+      "serving_keys",
+      "None"
+     ],
+     [
+      "external",
+      "None"
+     ],
+     [
+      "return_type",
+      "'pandas'"
+     ],
+     [
+      "force_sql_client",
+      "False"
+     ],
+     [
+      "force_rest_client",
+      "False"
+     ],
+     [
+      "entry",
+      "None"
+     ]
+    ]
+   },
+   "get_keywords": {
+    "parameters": []
+   },
+   "get_keywords_metadata": {
+    "parameters": []
+   },
+   "get_last_accessed_training_dataset": {
+    "parameters": []
+   },
+   "get_log_timeline": {
+    "parameters": [
+     [
+      "wallclock_time",
+      "None"
+     ],
+     [
+      "limit",
+      "None"
+     ],
+     [
+      "transformed",
+      "False"
+     ]
+    ]
+   },
+   "get_models": {
+    "parameters": [
+     [
+      "training_dataset_version",
+      "None"
+     ]
+    ]
+   },
+   "get_models_provenance": {
+    "parameters": [
+     [
+      "training_dataset_version",
+      "None"
+     ]
+    ]
+   },
+   "get_newest_model": {
+    "parameters": [
+     [
+      "training_dataset_version",
+      "None"
+     ]
+    ]
+   },
+   "get_parent_feature_groups": {
+    "parameters": []
+   },
+   "get_root_fg": {
+    "parameters": []
+   },
+   "get_tag": {
+    "parameters": [
+     [
+      "name"
+     ]
+    ]
+   },
+   "get_tag_metadata": {
+    "parameters": [
+     [
+      "name"
+     ]
+    ]
+   },
+   "get_tags": {
+    "parameters": []
+   },
+   "get_tags_metadata": {
+    "parameters": []
+   },
+   "get_train_test_split": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "read_options",
+      "None"
+     ],
+     [
+      "primary_key",
+      "False"
+     ],
+     [
+      "event_time",
+      "False"
+     ],
+     [
+      "training_helper_columns",
+      "False"
+     ],
+     [
+      "dataframe_type",
+      "'default'"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "get_train_validation_test_split": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "read_options",
+      "None"
+     ],
+     [
+      "primary_key",
+      "False"
+     ],
+     [
+      "event_time",
+      "False"
+     ],
+     [
+      "training_helper_columns",
+      "False"
+     ],
+     [
+      "dataframe_type",
+      "'default'"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "get_training_data": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "read_options",
+      "None"
+     ],
+     [
+      "primary_key",
+      "False"
+     ],
+     [
+      "event_time",
+      "False"
+     ],
+     [
+      "training_helper_columns",
+      "False"
+     ],
+     [
+      "dataframe_type",
+      "'default'"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "get_training_dataset_keywords": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ]
+    ]
+   },
+   "get_training_dataset_keywords_metadata": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ]
+    ]
+   },
+   "get_training_dataset_schema": {
+    "parameters": [
+     [
+      "training_dataset_version",
+      "None"
+     ]
+    ]
+   },
+   "get_training_dataset_statistics": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "before_transformation",
+      "False"
+     ],
+     [
+      "feature_names",
+      "None"
+     ]
+    ]
+   },
+   "get_training_dataset_tag": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "name"
+     ]
+    ]
+   },
+   "get_training_dataset_tag_metadata": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "name"
+     ]
+    ]
+   },
+   "get_training_dataset_tags": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ]
+    ]
+   },
+   "get_training_dataset_tags_metadata": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ]
+    ]
+   },
+   "get_training_datasets": {
+    "parameters": []
+   },
+   "id": {
+    "property": true,
+    "setter": true
+   },
+   "inference_helper_columns": {
+    "property": true,
+    "setter": true
+   },
+   "init_batch_scoring": {
+    "parameters": [
+     [
+      "training_dataset_version",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ]
+    ]
+   },
+   "init_feature_logger": {
+    "parameters": [
+     [
+      "feature_logger"
+     ]
+    ]
+   },
+   "init_serving": {
+    "parameters": [
+     [
+      "training_dataset_version",
+      "None"
+     ],
+     [
+      "external",
+      "None"
+     ],
+     [
+      "options",
+      "None"
+     ],
+     [
+      "init_sql_client",
+      "None"
+     ],
+     [
+      "init_rest_client",
+      "False"
+     ],
+     [
+      "reset_rest_client",
+      "False"
+     ],
+     [
+      "config_rest_client",
+      "None"
+     ],
+     [
+      "default_client",
+      "None"
+     ],
+     [
+      "feature_logger",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "json": {
+    "parameters": []
+   },
+   "labels": {
+    "property": true,
+    "setter": true
+   },
+   "log": {
+    "parameters": [
+     [
+      "logging_data",
+      "None"
+     ],
+     [
+      "untransformed_features",
+      "None"
+     ],
+     [
+      "predictions",
+      "None"
+     ],
+     [
+      "transformed_features",
+      "None"
+     ],
+     [
+      "inference_helper_columns",
+      "None"
+     ],
+     [
+      "request_parameters",
+      "None"
+     ],
+     [
+      "event_time",
+      "None"
+     ],
+     [
+      "serving_keys",
+      "None"
+     ],
+     [
+      "extra_logging_features",
+      "None"
+     ],
+     [
+      "request_id",
+      "None"
+     ],
+     [
+      "write_options",
+      "None"
+     ],
+     [
+      "training_dataset_version",
+      "None"
+     ],
+     [
+      "model",
+      "None"
+     ],
+     [
+      "model_name",
+      "None"
+     ],
+     [
+      "model_version",
+      "None"
+     ]
+    ]
+   },
+   "logging_enabled": {
+    "property": true,
+    "setter": true
+   },
+   "materialize_log": {
+    "parameters": [
+     [
+      "wait",
+      "False"
+     ],
+     [
+      "transformed",
+      "None"
+     ]
+    ]
+   },
+   "max_feature_age": {
+    "property": true
+   },
+   "missing_mandatory_tags": {
+    "property": true
+   },
+   "model_dependent_transformations": {
+    "property": true
+   },
+   "name": {
+    "property": true,
+    "setter": true
+   },
+   "on_demand_transformations": {
+    "property": true
+   },
+   "pause_logging": {
+    "parameters": []
+   },
+   "primary_keys": {
+    "property": true
+   },
+   "purge_all_training_data": {
+    "parameters": []
+   },
+   "purge_training_data": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ]
+    ]
+   },
+   "query": {
+    "property": true,
+    "setter": true
+   },
+   "read_log": {
+    "parameters": [
+     [
+      "start_time",
+      "None"
+     ],
+     [
+      "end_time",
+      "None"
+     ],
+     [
+      "filter",
+      "None"
+     ],
+     [
+      "transformed",
+      "False"
+     ],
+     [
+      "training_dataset_version",
+      "None"
+     ],
+     [
+      "model",
+      "None"
+     ],
+     [
+      "model_name",
+      "None"
+     ],
+     [
+      "model_version",
+      "None"
+     ],
+     [
+      "online",
+      "False"
+     ]
+    ]
+   },
+   "recreate_training_dataset": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "statistics_config",
+      "None"
+     ],
+     [
+      "write_options",
+      "None"
+     ],
+     [
+      "spine",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ]
+    ]
+   },
+   "request_parameters": {
+    "property": true
+   },
+   "resume_logging": {
+    "parameters": []
+   },
+   "schema": {
+    "property": true,
+    "setter": true
+   },
+   "serving_keys": {
+    "property": true,
+    "setter": true
+   },
+   "set_keywords": {
+    "parameters": [
+     [
+      "keywords"
+     ]
+    ]
+   },
+   "set_log_materialization_interval": {
+    "parameters": [
+     [
+      "interval"
+     ]
+    ]
+   },
+   "set_training_dataset_keywords": {
+    "parameters": [
+     [
+      "training_dataset_version"
+     ],
+     [
+      "keywords"
+     ]
+    ]
+   },
+   "to_dict": {
+    "parameters": []
+   },
+   "train_test_split": {
+    "parameters": [
+     [
+      "test_size",
+      "None"
+     ],
+     [
+      "train_start",
+      "''"
+     ],
+     [
+      "train_end",
+      "''"
+     ],
+     [
+      "test_start",
+      "''"
+     ],
+     [
+      "test_end",
+      "''"
+     ],
+     [
+      "description",
+      "''"
+     ],
+     [
+      "extra_filter",
+      "None"
+     ],
+     [
+      "statistics_config",
+      "None"
+     ],
+     [
+      "read_options",
+      "None"
+     ],
+     [
+      "spine",
+      "None"
+     ],
+     [
+      "primary_key",
+      "False"
+     ],
+     [
+      "event_time",
+      "False"
+     ],
+     [
+      "training_helper_columns",
+      "False"
+     ],
+     [
+      "dataframe_type",
+      "'default'"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "lookback",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ],
+     [
+      "tags",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ],
+     [
+      "seed",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "train_validation_test_split": {
+    "parameters": [
+     [
+      "validation_size",
+      "None"
+     ],
+     [
+      "test_size",
+      "None"
+     ],
+     [
+      "train_start",
+      "''"
+     ],
+     [
+      "train_end",
+      "''"
+     ],
+     [
+      "validation_start",
+      "''"
+     ],
+     [
+      "validation_end",
+      "''"
+     ],
+     [
+      "test_start",
+      "''"
+     ],
+     [
+      "test_end",
+      "''"
+     ],
+     [
+      "description",
+      "''"
+     ],
+     [
+      "extra_filter",
+      "None"
+     ],
+     [
+      "statistics_config",
+      "None"
+     ],
+     [
+      "read_options",
+      "None"
+     ],
+     [
+      "spine",
+      "None"
+     ],
+     [
+      "primary_key",
+      "False"
+     ],
+     [
+      "event_time",
+      "False"
+     ],
+     [
+      "training_helper_columns",
+      "False"
+     ],
+     [
+      "dataframe_type",
+      "'default'"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "lookback",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ],
+     [
+      "tags",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ],
+     [
+      "seed",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "training_data": {
+    "parameters": [
+     [
+      "start_time",
+      "None"
+     ],
+     [
+      "end_time",
+      "None"
+     ],
+     [
+      "description",
+      "''"
+     ],
+     [
+      "extra_filter",
+      "None"
+     ],
+     [
+      "statistics_config",
+      "None"
+     ],
+     [
+      "read_options",
+      "None"
+     ],
+     [
+      "spine",
+      "None"
+     ],
+     [
+      "primary_key",
+      "False"
+     ],
+     [
+      "event_time",
+      "False"
+     ],
+     [
+      "training_helper_columns",
+      "False"
+     ],
+     [
+      "dataframe_type",
+      "'default'"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "lookback",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ],
+     [
+      "tags",
+      "None"
+     ],
+     [
+      "spine_df",
+      "None"
+     ]
+    ],
+    "kwargs": true
+   },
+   "training_helper_columns": {
+    "property": true,
+    "setter": true
+   },
+   "transform": {
+    "parameters": [
+     [
+      "feature_vector"
+     ],
+     [
+      "external",
+      "None"
+     ],
+     [
+      "transformation_context",
+      "None"
+     ],
+     [
+      "return_type",
+      "None"
+     ],
+     [
+      "n_processes",
+      "None"
+     ]
+    ]
+   },
+   "transformation_functions": {
+    "property": true,
+    "setter": true
+   },
+   "update": {
+    "parameters": []
+   },
+   "update_from_response_json": {
+    "parameters": [
+     [
+      "json_dict"
+     ]
+    ]
+   },
+   "update_last_accessed_training_dataset": {
+    "parameters": [
+     [
+      "version"
+     ]
+    ]
+   },
+   "version": {
+    "property": true,
+    "setter": true
+   },
+   "visualize_transformations": {
+    "parameters": [
+     [
+      "kind",
+      "'all'"
+     ],
+     [
+      "mode",
+      "'auto'"
+     ],
+     [
+      "orient",
+      "'LR'"
+     ]
+    ]
+   }
+  },
+  "FeatureStore": {
+   "create_feature_view": {
+    "parameters": [
+     [
+      "name"
+     ],
+     [
+      "query"
+     ],
+     [
+      "version",
+      "None"
+     ],
+     [
+      "description",
+      "''"
+     ],
+     [
+      "labels",
+      "None"
+     ],
+     [
+      "inference_helper_columns",
+      "None"
+     ],
+     [
+      "training_helper_columns",
+      "None"
+     ],
+     [
+      "transformation_functions",
+      "None"
+     ],
+     [
+      "logging_enabled",
+      "False"
+     ],
+     [
+      "max_feature_age",
+      "None"
+     ],
+     [
+      "extra_log_columns",
+      "None"
+     ],
+     [
+      "tags",
+      "None"
+     ],
+     [
+      "logging_materialization_interval",
+      "None"
+     ],
+     [
+      "logging_transport",
+      "None"
+     ]
+    ]
+   },
+   "create_transformation_function": {
+    "parameters": [
+     [
+      "transformation_function"
+     ],
+     [
+      "version",
+      "None"
+     ]
+    ]
+   },
+   "get_feature_view": {
+    "parameters": [
+     [
+      "name"
+     ],
+     [
+      "version",
+      "None"
+     ]
+    ]
+   },
+   "get_feature_views": {
+    "parameters": [
+     [
+      "name"
+     ]
+    ]
+   },
+   "get_or_create_feature_view": {
+    "parameters": [
+     [
+      "name"
+     ],
+     [
+      "query"
+     ],
+     [
+      "version"
+     ],
+     [
+      "description",
+      "''"
+     ],
+     [
+      "labels",
+      "None"
+     ],
+     [
+      "inference_helper_columns",
+      "None"
+     ],
+     [
+      "training_helper_columns",
+      "None"
+     ],
+     [
+      "transformation_functions",
+      "None"
+     ],
+     [
+      "logging_enabled",
+      "False"
+     ],
+     [
+      "max_feature_age",
+      "None"
+     ],
+     [
+      "extra_log_columns",
+      "None"
+     ],
+     [
+      "tags",
+      "None"
+     ],
+     [
+      "logging_materialization_interval",
+      "None"
+     ],
+     [
+      "logging_transport",
+      "None"
+     ]
+    ]
+   },
+   "get_transformation_function": {
+    "parameters": [
+     [
+      "name"
+     ],
+     [
+      "version",
+      "None"
+     ]
+    ]
+   },
+   "get_transformation_functions": {
+    "parameters": []
+   },
+   "search_feature_views": {
+    "parameters": [
+     [
+      "search_term",
+      "None"
+     ],
+     [
+      "keyword_filter",
+      "None"
+     ],
+     [
+      "tag_filter",
+      "None"
+     ],
+     [
+      "offset",
+      "0"
+     ],
+     [
+      "limit",
+      "100"
+     ],
+     [
+      "global_search",
+      "False"
+     ]
+    ]
+   }
+  },
+  "TransformationFunction": {
+   "alias": {
+    "parameters": []
+   },
+   "delete": {
+    "parameters": []
+   },
+   "execute": {
+    "parameters": []
+   },
+   "executor": {
+    "parameters": [
+     [
+      "statistics",
+      "None"
+     ],
+     [
+      "context",
+      "None"
+     ],
+     [
+      "online",
+      "False"
+     ]
+    ]
+   },
+   "save": {
+    "parameters": []
+   }
+  }
+ }
+}

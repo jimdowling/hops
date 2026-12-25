@@ -45,8 +45,16 @@ class TestComputeStatistics:
             "sum": 12.0,
             "mean": 3.0,
             "std_dev": pytest.approx(1.632993161855452),
+            "percentiles": pytest.approx(
+                pd.Series([3, 1, 3, 5]).quantile([n / 100 for n in range(1, 100)]).tolist()
+            ),
             "exact_num_distinct_values": 3,
             "unique_values": [1, 3, 5],
+            "histogram": [
+                {"value": 3, "count": 2, "ratio": 0.4},
+                {"value": 1, "count": 1, "ratio": 0.2},
+                {"value": 5, "count": 1, "ratio": 0.2},
+            ],
         }
         assert isinstance(statistics["min"], int) and isinstance(statistics["sum"], float)
 
@@ -63,6 +71,7 @@ class TestComputeStatistics:
             "sum": 4.0,
             "mean": 2.0,
             "std_dev": pytest.approx(0.7071067811865476),
+            "percentiles": pytest.approx([1.5 + n / 100 for n in range(1, 100)]),
         }
 
     def test_decimals_as_doubles(self):
@@ -94,6 +103,11 @@ class TestComputeStatistics:
             "completeness": 0.8,
             "exact_num_distinct_values": 3,
             "unique_values": ["dk", "no", "se"],
+            "histogram": [
+                {"value": "se", "count": 2, "ratio": 0.4},
+                {"value": "dk", "count": 1, "ratio": 0.2},
+                {"value": "no", "count": 1, "ratio": 0.2},
+            ],
         }
 
     def test_booleans(self):
@@ -130,6 +144,7 @@ class TestComputeStatistics:
             "completeness": 0.0,
             "exact_num_distinct_values": 0,
             "unique_values": [],
+            "histogram": [],
         }
 
     def test_one_value_has_no_standard_deviation(self):

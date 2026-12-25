@@ -10,6 +10,7 @@ import os
 import statistics
 from datetime import datetime
 from decimal import Decimal
+from typing import ClassVar
 
 import pandas as pd
 import pyarrow as pa
@@ -144,7 +145,7 @@ def view(connection=None, **changed):
         ],
         **changed,
     }
-    return hops.FeatureView("churn", 1, customers.select_all(), connection=connection, **given)
+    return hops.FeatureView("churn", customers.select_all(), 1, connection=connection, **given)
 
 
 def expected(customer_id, train_ids):
@@ -186,15 +187,15 @@ class TestTheView:
         assert [(f.name, f.kind, f.output_names) for f in fv.transformation_functions] == [
             ("scaled_age", MODEL_DEPENDENT, ("age_scaled",)),
             ("country", MODEL_DEPENDENT, ("country",)),
-            ("days_since", MODEL_DEPENDENT, ("tenure",)),
             ("as_number", MODEL_DEPENDENT, ("target",)),
+            ("days_since", MODEL_DEPENDENT, ("tenure",)),
         ]
-        assert fv.request_parameters == ("basket",)
+        assert fv.request_parameters == ["basket"]
 
     def test_the_features_of_a_transformed_vector(self):
         fv = view()
 
-        assert fv.transformed_features == (
+        assert fv.transformed_features == [
             TransformedFeature("customer_id", "bigint"),
             TransformedFeature("credit", "decimal(10,2)"),
             TransformedFeature("basket_per_year", "double"),
@@ -202,7 +203,7 @@ class TestTheView:
             TransformedFeature("age_scaled", "double"),
             TransformedFeature("country", "bigint"),
             TransformedFeature("tenure", "bigint"),
-        )
+        ]
         assert [feature.name for feature in fv.vector_features] == [
             "customer_id",
             "country",
@@ -212,10 +213,10 @@ class TestTheView:
         ]
 
     def test_a_view_without_functions_has_its_vector_features(self):
-        fv = hops.FeatureView("plain", 1, customers.select(["customer_id", "age"]))
+        fv = hops.FeatureView("plain", customers.select(["customer_id", "age"]), 1)
 
-        assert fv.transformation_functions == fv.on_demand_functions == ()
-        assert fv.request_parameters == () and fv.statistics == {}
+        assert fv.transformation_functions == fv.on_demand_functions == []
+        assert fv.request_parameters == [] and fv.statistics == {}
         assert [(f.name, f.type) for f in fv.transformed_features] == [
             (f.name, f.type) for f in fv.vector_features
         ]
@@ -244,7 +245,7 @@ class TestTheView:
         query = customers.select(["customer_id"]).join(
             orders.select([]).aggregate({"amount": ["sum"], "*": ["count"]}), on=["customer_id"]
         )
-        fv = hops.FeatureView("orders", 1, query, transformation_functions=[mean_order])
+        fv = hops.FeatureView("orders", query, 1, transformation_functions=[mean_order])
 
         assert [feature.name for feature in fv.transformed_features] == [
             "customer_id",
@@ -273,7 +274,7 @@ class TestOnline:
         assert db.batches() == [
             [("customers", {"customer_id": 3}, ("country", "age", "credit", "joined", "segment"))]
         ]
-        assert fv.get_inference_helper({"customer_id": 3}, "dict") == {"segment": "b"}
+        assert fv.get_inference_helper({"customer_id": 3}, return_type="dict") == {"segment": "b"}
 
     def test_vectors_as_frames_and_arrays_have_the_transformed_columns(self, db):
         fv = view(db)
@@ -337,9 +338,9 @@ class TestOnline:
             return customer_id + age
 
         query = customers.select(["age"])
-        fv = hops.FeatureView("ages", 1, query, connection=db, on_demand_functions=[key_plus_age])
+        fv = hops.FeatureView("ages", query, 1, connection=db, on_demand_functions=[key_plus_age])
 
-        assert fv.request_parameters == ("customer_id",)
+        assert fv.request_parameters == ["customer_id"]
         assert fv.get_feature_vector({"customer_id": 2}) == [26, 28]
 
     def test_statistics_that_are_not_fitted_are_an_error_at_the_read(self, db):
@@ -355,7 +356,7 @@ class TestOnline:
 
         query = customers.select(["customer_id", "credit"])
         fv = hops.FeatureView(
-            "credit", 1, query, connection=db, transformation_functions=[discounted("credit")]
+            "credit", query, 1, connection=db, transformation_functions=[discounted("credit")]
         )
         entries = [{"customer_id": 1}, {"customer_id": 2}]
 
@@ -371,7 +372,7 @@ class TestOffline:
         fv = view(db)
         fv.fit_statistics(lake().read(fv.resolved))
 
-        batch = fv.get_batch_data(offline=lake(), return_type="arrow")
+        batch = fv.get_batch_data(offline=lake(), dataframe_type="arrow")
         vectors = fv.get_feature_vectors(
             [{"customer_id": n} for n in BY_ID],
             request_parameters=[{"basket": row["basket"]} for row in CUSTOMERS],
@@ -386,7 +387,7 @@ class TestOffline:
         fv.fit_statistics(lake().read(fv.resolved))
 
         frame = fv.get_batch_data(offline=lake())
-        polars = fv.get_batch_data(offline=lake(), return_type="polars")
+        polars = fv.get_batch_data(offline=lake(), dataframe_type="polars")
 
         assert isinstance(frame, pd.DataFrame) and list(frame.columns) == NAMES
         assert polars.columns == NAMES and polars.height == 13
@@ -394,31 +395,24 @@ class TestOffline:
     def test_untransformed_data_has_the_on_demand_features(self):
         fv = view()
 
-        batch = fv.get_batch_data(offline=lake(), return_type="arrow", transformed=False)
-        features, labels = fv.training_data(offline=lake(), return_type="arrow", transformed=False)
-
-        assert (
-            batch.column_names
-            == features.column_names
-            == [
-                "customer_id",
-                "country",
-                "age",
-                "credit",
-                "joined",
-                "basket_per_year",
-                "tag",
-            ]
+        batch = fv.get_batch_data(offline=lake(), dataframe_type="arrow", transformed=False)
+        features, labels = fv.training_data(
+            offline=lake(), dataframe_type="arrow", transformed=False
         )
+
+        names = ["customer_id", "country", "age", "credit", "joined", "basket_per_year", "tag"]
+        assert features.column_names == names
+        # As in Hopsworks, untransformed batch data has the inference helpers.
+        assert batch.column_names == [*names, "segment"]
         assert labels.column_names == ["churned"]
-        assert by_customer(batch)[4][-2:] == [50.0 / 32, "a-fi"]
-        # Nothing was fitted for a read that applies no function with statistics.
-        assert fv.statistics == {}
+        assert by_customer(batch)[4][-3:-1] == [50.0 / 32, "a-fi"]
+        # The version has its statistics whatever the read applies.
+        assert set(fv.get_training_datasets()[0].statistics) == {"age", "country"}
 
     def test_training_data_fits_the_statistics_on_its_rows(self):
         fv = view()
 
-        features, labels = fv.training_data(offline=lake(), return_type="arrow")
+        features, labels = fv.training_data(offline=lake(), dataframe_type="arrow")
 
         assert features.column_names == NAMES and labels.column_names == ["target"]
         assert by_customer(features) == {n: pytest.approx(expected(n, BY_ID)) for n in BY_ID}
@@ -431,7 +425,7 @@ class TestOffline:
         fv = view(db)
 
         x_train, x_test, y_train, y_test = fv.train_test_split(
-            0.25, offline=lake(), seed=5, return_type="arrow"
+            0.25, offline=lake(), seed=5, dataframe_type="arrow"
         )
         train_ids = x_train.column("customer_id").to_pylist()
         test_ids = x_test.column("customer_id").to_pylist()
@@ -456,7 +450,7 @@ class TestOffline:
         fv.train_test_split(0.25, offline=lake(), seed=5)
         fitted = fv.statistics
 
-        x_train, _, _, _ = fv.train_test_split(0.5, offline=lake(), seed=6, return_type="arrow")
+        x_train, _, _, _ = fv.train_test_split(0.5, offline=lake(), seed=6, dataframe_type="arrow")
         fv.training_data(offline=lake())
 
         assert fv.statistics == fitted
@@ -470,7 +464,7 @@ class TestOffline:
         fv = view()
 
         parts = fv.train_validation_test_split(
-            0.25, 0.25, offline=lake(), seed=2, return_type="arrow"
+            0.25, 0.25, offline=lake(), seed=2, dataframe_type="arrow"
         )
         train_ids = parts[0].column("customer_id").to_pylist()
 
@@ -487,7 +481,7 @@ class TestOffline:
             "country": {"unique_values": ["se"]},
         }
 
-        x_train, _, _, _ = fv.train_test_split(0.25, offline=lake(), seed=5, return_type="arrow")
+        x_train, _, _, _ = fv.train_test_split(0.25, offline=lake(), seed=5, dataframe_type="arrow")
 
         rows = {row["customer_id"]: row for row in x_train.to_pylist()}
         assert all(row["age_scaled"] == pytest.approx(n) for n, row in rows.items() if n != 13)
@@ -497,12 +491,12 @@ class TestOffline:
     def test_a_parameter_of_the_request_that_is_no_feature_of_the_view(self):
         fv = hops.FeatureView(
             "no_basket",
-            1,
             customers.select(["customer_id", "age"]),
+            1,
             on_demand_functions=[basket_per_year],
         )
 
-        assert fv.request_parameters == ("basket",)
+        assert fv.request_parameters == ["basket"]
         with pytest.raises(TransformationError, match="training helper column") as error:
             fv.get_batch_data(offline=lake())
         assert "basket_per_year reads ['basket']" in str(error.value)
@@ -529,8 +523,8 @@ class TestOffline:
     def test_the_batch_query_of_a_view_whose_vector_is_computed(self):
         fv = hops.FeatureView(
             "basket",
-            1,
             customers.select(["basket", "age"]),
+            1,
             training_helper_columns=["basket", "age"],
             on_demand_functions=[basket_per_year],
         )
@@ -539,7 +533,7 @@ class TestOffline:
         assert fv.get_batch_query().startswith(
             'SELECT "fg0"."basket" AS "basket", "fg0"."age" AS "age"\n'
         )
-        batch = fv.get_batch_data(offline=lake(), return_type="arrow")
+        batch = fv.get_batch_data(offline=lake(), dataframe_type="arrow")
         assert batch.column_names == ["basket_per_year"] and batch.num_rows == 13
 
     def test_a_context_reaches_the_functions(self):
@@ -549,24 +543,138 @@ class TestOffline:
 
         query = customers.select(["customer_id", "credit", "churned"])
         fv = hops.FeatureView(
-            "credit", 1, query, labels=["churned"], transformation_functions=[discounted]
+            "credit", query, 1, labels=["churned"], transformation_functions=[discounted]
         )
         context = {"factor": 2.0}
 
         batch = fv.get_batch_data(
-            offline=lake(), return_type="arrow", transformation_context=context
+            offline=lake(), dataframe_type="arrow", transformation_context=context
         )
         features, _ = fv.training_data(
-            offline=lake(), return_type="arrow", transformation_context=context
+            offline=lake(), dataframe_type="arrow", transformation_context=context
         )
         parts = fv.train_test_split(
-            0.5, offline=lake(), return_type="arrow", transformation_context=context
+            0.5, offline=lake(), dataframe_type="arrow", transformation_context=context
         )
 
         for table in (batch, features, parts[0], parts[1]):
             for customer_id, credit, discounted_credit in by_customer(table).values():
                 if customer_id != 13:
                     assert discounted_credit == float(credit) * 2 == customer_id * 200 + 1.0
+
+
+class TestApartFromARead:
+    """The functions applied to vectors and data that the caller has."""
+
+    PLAIN: ClassVar = {"transform": False, "on_demand_features": False}
+
+    @pytest.fixture
+    def fv(self, db):
+        fv = view(db)
+        fv.train_test_split(0.25, offline=lake(), seed=5)
+        fv.init_serving(1)
+        return fv
+
+    def test_the_stages_give_what_one_read_gives(self, fv):
+        ids = (1, 2, 5)
+        entries = [{"customer_id": n} for n in ids]
+        whole = fv.get_feature_vectors(entries, request_parameters=baskets(*ids))
+        raw = fv.get_feature_vectors(entries, **self.PLAIN)
+
+        # `tag` reads the helper column `segment`, which a vector does not hold.
+        assert [vector[0] for vector in raw] == list(ids)
+        assert len(raw[0]) == len(fv.vector_features)
+        parameters = [
+            {**basket, "segment": BY_ID[n]["segment"]} for n, basket in zip(ids, baskets(*ids))
+        ]
+        on_demand = fv.compute_on_demand_features(raw, parameters)
+        assert on_demand == fv.get_feature_vectors(
+            entries, transform=False, request_parameters=baskets(*ids)
+        )
+        assert fv.transform(on_demand) == whole
+
+    def test_one_vector_stays_one_and_a_frame_a_frame(self, fv):
+        parameters = {"basket": 10.0, "segment": "a"}
+        vector = fv.get_feature_vector({"customer_id": 1}, **self.PLAIN)
+        frame = fv.get_feature_vector({"customer_id": 1}, return_type="pandas", **self.PLAIN)
+
+        one = fv.transform(fv.compute_on_demand_features(vector, parameters))
+        framed = fv.transform(fv.compute_on_demand_features(frame, parameters))
+        polars = fv.compute_on_demand_features(vector, parameters, return_type="polars")
+        assert len(one) == len(NAMES) and list(framed.columns) == NAMES
+        assert framed.iloc[0].tolist() == pytest.approx(one)
+        assert polars.columns[-2:] == ["basket_per_year", "tag"]
+
+    def test_a_vector_of_another_length_is_refused(self, fv):
+        with pytest.raises(errors.FeatureViewError, match="has 2 values where the features are"):
+            fv.transform([1, 2])
+
+    def test_a_view_without_functions_returns_what_it_is_given(self, db):
+        fv = hops.FeatureView("plain", customers.select(["age"]), connection=db)
+        given = [[1]]
+        with pytest.warns(UserWarning, match="does not have any on-demand features"):
+            assert fv.compute_on_demand_features(given) is given
+        with pytest.warns(UserWarning, match="model-dependent transformations"):
+            assert fv.transform(given) is given
+
+    def test_functions_on_test_data(self, fv):
+        ages = fv.statistics["age"]
+        row = {"age": 40, "country": "se", "joined": datetime(2026, 1, 2), "churned": True}
+
+        computed = fv.execute_mdts(row)
+        assert computed["age_scaled"] == pytest.approx((40 - ages["mean"]) / ages["std_dev"])
+        assert (computed["tenure"], computed["target"]) == (30, 1) and "age" not in computed
+        frame = fv.execute_odts(
+            pd.DataFrame({"segment": ["a"], "country": ["se"], "basket": [80.0], "age": [40]})
+        )
+        assert frame["tag"].tolist() == ["a-se"] and frame["basket_per_year"].tolist() == [2.0]
+
+    def test_functions_by_name(self, fv):
+        ages = fv.statistics["age"]
+
+        assert list(fv.on_demand_transformations) == ["basket_per_year", "tag"]
+        assert list(fv.model_dependent_transformations) == [
+            "age_scaled",
+            "country",
+            "target",
+            "tenure",
+        ]
+        assert fv.model_dependent_transformations["age_scaled"](40) == pytest.approx(
+            (40 - ages["mean"]) / ages["std_dev"]
+        )
+        assert fv.on_demand_transformations["tag"]("a", "se") == "a-se"
+        assert fv["tag"].name == fv.tag.name == "tag"
+        with pytest.raises(KeyError, match="no transformation function called 'other'"):
+            fv["other"]
+        with pytest.raises(AttributeError, match="no attribute 'other'"):
+            fv.other  # noqa: B018
+
+    def test_a_passed_value_is_an_input(self, fv):
+        entry, parameters = {"customer_id": 1}, {"basket": 100.0}
+        vector = fv.get_feature_vector(entry, {"age": 50}, request_parameters=parameters)
+        extra = fv.get_feature_vector(entry, {"basket": 100.0, "age": 50})
+
+        ages = fv.statistics["age"]
+        assert vector == extra
+        assert vector[NAMES.index("basket_per_year")] == 2.0
+        assert vector[NAMES.index("age_scaled")] == pytest.approx(
+            (50 - ages["mean"]) / ages["std_dev"]
+        )
+
+    def test_the_picture(self, capsys):
+        fv = view()
+        fv.visualize_transformations()
+        text = capsys.readouterr().out
+        assert text.startswith("Model-Dependent Transformations\nTransformation Execution DAG")
+        assert "On-Demand Transformations" in text
+        assert "  scaled_age (mode: default)  [drops: age]" in text
+
+        fv.visualize_transformations("on_demand", "mermaid", orient="TD")
+        text = capsys.readouterr().out
+        assert "flowchart TD" in text and 'n1("<b>tag</b>")' in text
+        assert 'input -->|"segment, country"| n1' in text and "scaled_age" not in text
+        with pytest.raises(ValueError, match="Invalid kind"):
+            fv.visualize_transformations("all_of_them")
 
 
 class TestSavedView:
@@ -581,7 +689,7 @@ class TestSavedView:
         fv.save(tmp_path / "churn.json")
         document = json.loads((tmp_path / "churn.json").read_text(encoding="utf-8"))
 
-        assert document == fv.to_dict() and document["formatVersion"] == 2
+        assert document == fv.to_dict() and document["formatVersion"] == 3
         assert document["onDemandFunctions"][0] == {
             "name": "basket_per_year",
             "sourceCode": (
@@ -599,6 +707,7 @@ class TestSavedView:
             "droppedArgumentNames": [],
             "statisticsArgumentNames": [],
             "outputColumnNames": ["basket_per_year"],
+            "transformationContext": {},
         }
         scaled = document["transformationFunctions"][0]
         assert scaled["sourceCode"] == (
@@ -615,11 +724,12 @@ class TestSavedView:
         assert [f["outputColumnNames"] for f in document["transformationFunctions"]] == [
             ["age_scaled"],
             ["country"],
-            ["tenure"],
             ["target"],
+            ["tenure"],
         ]
-        assert document["statistics"] == fv.statistics
-        assert set(document["statistics"]) == {"age", "country"}
+        assert document["statistics"] == {}
+        assert document["trainingDatasets"][0]["statistics"] == fv.statistics
+        assert set(fv.statistics) == {"age", "country"}
 
     def test_a_loaded_view_transforms_as_the_saved_one(self, db, tmp_path):
         fv = self.fitted(db)
@@ -639,15 +749,17 @@ class TestSavedView:
             entries, request_parameters=parameters
         ) == fv.get_feature_vectors(entries, request_parameters=parameters)
         assert by_customer(
-            loaded.get_batch_data(offline=lake(), return_type="arrow")
-        ) == by_customer(fv.get_batch_data(offline=lake(), return_type="arrow"))
+            loaded.get_batch_data(offline=lake(), dataframe_type="arrow")
+        ) == by_customer(fv.get_batch_data(offline=lake(), dataframe_type="arrow"))
         again = [
             part.to_pylist()
-            for part in loaded.train_test_split(0.25, offline=lake(), seed=5, return_type="arrow")
+            for part in loaded.train_test_split(
+                0.25, offline=lake(), seed=5, dataframe_type="arrow"
+            )
         ]
         assert again == [
             part.to_pylist()
-            for part in fv.train_test_split(0.25, offline=lake(), seed=5, return_type="arrow")
+            for part in fv.train_test_split(0.25, offline=lake(), seed=5, dataframe_type="arrow")
         ]
 
     def test_a_view_is_saved_before_its_statistics_are_fitted(self, db):
@@ -680,10 +792,10 @@ class TestSavedView:
 
         loaded = hops.FeatureView.from_dict(document | {"formatVersion": 1})
 
-        assert loaded.transformation_functions == loaded.on_demand_functions == ()
-        assert loaded.to_dict()["formatVersion"] == 2
-        with pytest.raises(errors.FeatureViewError, match="format version 3"):
-            hops.FeatureView.from_dict(document | {"formatVersion": 3})
+        assert loaded.transformation_functions == loaded.on_demand_functions == []
+        assert loaded.to_dict()["formatVersion"] == 3
+        with pytest.raises(errors.FeatureViewError, match="format version 4"):
+            hops.FeatureView.from_dict(document | {"formatVersion": 4})
 
     def test_loading_a_view_executes_the_imports_in_it(self):
         document = view().to_dict()
@@ -701,26 +813,30 @@ class TestSavedView:
         with pytest.raises(TransformationError, match="only import statements and"):
             hops.FeatureView.from_dict(document)
 
-    def test_the_snapshots_of_a_training_read_are_saved(self):
+    def test_the_training_dataset_versions_are_saved(self):
         class Pinned(TableOffline):
             @property
             def snapshots(self):
                 return {("shop", "customers"): 123}
 
-        fv = view(on_demand_functions=[], transformation_functions=[])
-        assert fv.to_dict()["trainingSnapshots"] == []
+        fv = view()
+        assert fv.to_dict()["trainingDatasets"] == [] and fv.training_snapshots == {}
         fv.training_data(offline=Pinned({("shop", "customers"): mirror_table(FIELDS, CUSTOMERS)}))
 
         document = json.loads(json.dumps(fv.to_dict()))
         loaded = hops.FeatureView.from_dict(document)
 
-        assert document["trainingSnapshots"] == [
-            {"database": "shop", "table": "customers", "snapshot": 123}
-        ]
-        assert loaded.training_snapshots == fv.training_snapshots == {("shop", "customers"): 123}
+        [dataset] = loaded.get_training_datasets()
+        assert (dataset.version, dataset.snapshots) == (1, {("shop", "customers"): 123})
+        assert dataset.statistics == fv.get_training_datasets()[0].statistics != {}
         assert loaded.to_dict() == fv.to_dict()
-        del document["trainingSnapshots"]
-        assert hops.FeatureView.from_dict(document).training_snapshots == {}
+
+    def test_a_document_of_the_second_format_is_read(self):
+        document = view().to_dict()
+        del document["trainingDatasets"]
+        document |= {"formatVersion": 2, "trainingSnapshots": []}
+
+        assert hops.FeatureView.from_dict(document).get_training_datasets() == []
 
 
 class TestThroughAConnection:
@@ -734,8 +850,8 @@ class TestThroughAConnection:
         connection = server.connection()
         fv = connection.create_feature_view(
             "churn",
-            2,
             customers.select(["customer_id", "age", "country", "segment"]),
+            2,
             inference_helper_columns=["segment"],
             transformation_functions=[scaled_age("age").alias("age_scaled")],
             on_demand_functions=[tag],

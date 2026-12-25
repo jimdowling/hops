@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 import os
@@ -15,7 +16,16 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 
 from hops._table_io import _arrow, column_spec
-from hops.errors import AuthError, FeatureViewError, RonDBError, UnavailableError
+from hops._unsupported import refuse
+from hops.errors import (
+    AuthError,
+    FeatureViewError,
+    NotSupportedError,
+    RonDBError,
+    UnavailableError,
+    warn_version,
+)
+from hops.registry import Registry
 from hops.schema import ColumnType, TableSchema
 from hops.table import Table
 
@@ -23,7 +33,9 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from hops.feature_view import FeatureView
+    from hops.offline import Offline
     from hops.query import Query
+    from hops.transformation import TransformationFunction
     from hops.udf import Udf
 
 API_VERSION = "0.1.0"
@@ -40,6 +52,8 @@ def connect(
     verify: bool = True,
     timeout: float = 30.0,
     batch_size: int = 256,
+    registry: str | os.PathLike[str] | None = None,
+    offline: Offline | None = None,
 ) -> Connection:
     """Connects to a RonDB REST server.
 
@@ -58,15 +72,34 @@ def connect(
     `timeout`, in seconds, bounds each request from connecting to the last byte of its reply.
     A call with many rows is sent `batch_size` rows at a time.
 
+    `registry` is a directory that keeps feature views, their training dataset versions and
+    transformation functions, for programs that share it: `create_feature_view` saves to it and
+    `get_feature_view` reads from it. Reading a view runs the code of its transformation
+    functions, so the directory is to be trusted like code: only those who may run code in the
+    programs that read from it should be able to write to it.
+
+    `offline`, made with `hops.offline`, says where the offline copies of the tables are, for
+    the batch and training data of feature views.
+
     Nothing is sent until the first operation: call `ping()` to check the address, and any
     table operation to check the login.
     """
-    return Connection(host, user, password, database, port, ca_file, verify, timeout, batch_size)
+    connection = Connection(
+        host, user, password, database, port, ca_file, verify, timeout, batch_size
+    )
+    connection.offline = offline
+    if registry is not None:
+        connection.registry = Registry(registry)
+    return connection
 
 
 class Connection:
     """A pool of connections to one REST server under one login. Safe to share between
     threads."""
+
+    # Set by `connect`.
+    registry: Registry | None = None
+    offline: Offline | None = None
 
     def __init__(
         self,
@@ -295,50 +328,244 @@ class Connection:
                 rows[position] = row
         return rows
 
+    # Feature views: the methods of the feature store of Hopsworks.
+
     def create_feature_view(
         self,
         name: str,
-        version: int,
         query: Query,
+        version: int | None = None,
+        description: str | None = "",
+        labels: Sequence[str] | None = None,
+        inference_helper_columns: Sequence[str] | None = None,
+        training_helper_columns: Sequence[str] | None = None,
+        transformation_functions: Sequence[Udf | TransformationFunction] | None = None,
+        logging_enabled: bool | None = False,
+        max_feature_age: Any = None,
+        extra_log_columns: Any = None,
+        tags: Any = None,
+        logging_materialization_interval: str | None = None,
+        logging_transport: str | None = None,
         *,
-        labels: Sequence[str] = (),
-        inference_helper_columns: Sequence[str] = (),
-        training_helper_columns: Sequence[str] = (),
-        transformation_functions: Sequence[Udf] = (),
-        on_demand_functions: Sequence[Udf] = (),
-        description: str = "",
+        on_demand_functions: Sequence[Udf | TransformationFunction] | None = None,
         online: bool = True,
     ) -> FeatureView:
-        """A feature view over `query` that reads through this connection.
+        """A feature view over `query` that reads through this connection, saved to the
+        registry of the connection when it has one.
 
-        The roles name features of the query, and `transformation_functions` and
-        `on_demand_functions` are functions made with `hops.udf`, as `hops.FeatureView` takes
-        them. With `online`, the view is compiled for online reads now, and one that cannot be
-        read online is refused here with a `hops.errors.UnservableError` that says why.
-        Without it the view is for offline reads, and its first online read raises that error.
+        The roles name features of the query. `transformation_functions` and
+        `on_demand_functions` are functions made with `hops.udf` or got with
+        `get_transformation_function`, as `hops.FeatureView` takes them. Hopsworks attaches
+        on-demand functions to feature groups; a RonDB table has no place for them, so here
+        they are given to the view. With `online`, the view is compiled for online reads now,
+        and one that cannot be read online is refused here with a
+        `hops.errors.UnservableError` that says why. Without it the view is for offline reads,
+        and its first online read raises that error.
+
+        Without a `version` it is the next one in the registry, or 1 for a connection without
+        one, and a `hops.errors.VersionWarning` says which.
 
         Raises `hops.errors.QueryError` for a query that does not resolve and
         `hops.errors.FeatureViewError` for a role given to a name that is not a feature of
-        the query, or for transformation functions that cannot work on the view. Sends
-        nothing.
+        the query, for transformation functions that cannot work on the view, or for a version
+        that exists in the registry. Sends nothing.
         """
         from hops.feature_view import FeatureView
 
-        view = FeatureView(
-            name,
-            version,
-            query,
-            labels=labels,
-            inference_helper_columns=inference_helper_columns,
-            training_helper_columns=training_helper_columns,
-            transformation_functions=transformation_functions,
-            on_demand_functions=on_demand_functions,
-            description=description,
-            connection=self,
+        refuse(
+            "create_feature_view",
+            logging_enabled=logging_enabled,
+            max_feature_age=max_feature_age,
+            extra_log_columns=extra_log_columns or None,
+            tags=tags or None,
+            logging_materialization_interval=logging_materialization_interval,
+            logging_transport=logging_transport,
         )
-        if online:
-            view.init_serving()
+
+        def made(version: int) -> FeatureView:
+            view = FeatureView(
+                name,
+                query,
+                version,
+                labels=labels or (),
+                inference_helper_columns=inference_helper_columns or (),
+                training_helper_columns=training_helper_columns or (),
+                transformation_functions=transformation_functions or (),
+                on_demand_functions=on_demand_functions or (),
+                description=description or "",
+                connection=self,
+            )
+            if online:
+                view._compile()
+            return view
+
+        view = made(1 if version is None else version)
+        if self.registry is not None:
+            view._document()
+            taken = self.registry.claim_view(name, version)
+            try:
+                view = view if taken == view.version else made(taken)
+                self.registry.write_view(name, taken, view._document())
+            except BaseException:
+                self.registry.release_view(name, taken)
+                raise
+            view._registry = self.registry
+        if version is None:
+            warn_version(
+                f"No version provided for creating feature view `{name}`, incremented version to "
+                f"`{view.version}`.",
+            )
         return view
+
+    def get_or_create_feature_view(
+        self,
+        name: str,
+        query: Query,
+        version: int,
+        description: str | None = "",
+        labels: Sequence[str] | None = None,
+        inference_helper_columns: Sequence[str] | None = None,
+        training_helper_columns: Sequence[str] | None = None,
+        transformation_functions: Sequence[Udf | TransformationFunction] | None = None,
+        logging_enabled: bool | None = False,
+        max_feature_age: Any = None,
+        extra_log_columns: Any = None,
+        tags: Any = None,
+        logging_materialization_interval: str | None = None,
+        logging_transport: str | None = None,
+        *,
+        on_demand_functions: Sequence[Udf | TransformationFunction] | None = None,
+        online: bool = True,
+    ) -> FeatureView:
+        """The view of that name and version in the registry, or else a new one. The other
+        arguments are for a new one and are not compared with one that exists."""
+        self._needs_registry("get_or_create_feature_view")
+        return self.get_feature_view(name, version) or self.create_feature_view(
+            name,
+            query,
+            version,
+            description,
+            labels,
+            inference_helper_columns,
+            training_helper_columns,
+            transformation_functions,
+            logging_enabled,
+            max_feature_age,
+            extra_log_columns,
+            tags,
+            logging_materialization_interval,
+            logging_transport,
+            on_demand_functions=on_demand_functions,
+            online=online,
+        )
+
+    def get_feature_view(self, name: str, version: int | None = None) -> FeatureView | None:
+        """A feature view from the registry of the connection, None when there is none of that
+        name and version. Without a version it is version 1, with a
+        `hops.errors.VersionWarning`.
+
+        This runs the code of its transformation functions, and compares its tables with
+        those on the server: see `load_feature_view`."""
+        registry = self._needs_registry("get_feature_view")
+        if version is None:
+            warn_version(
+                f"No version provided for getting feature view `{name}`, defaulting to `1`.",
+            )
+            version = 1
+        document = registry.read_view(name, version)
+        if document is None:
+            return None
+        view = self._loaded_view(
+            document, f"the registry, {registry.view_directory(name, version)}"
+        )
+        view._registry = registry
+        return view
+
+    def get_feature_views(self, name: str) -> list[FeatureView]:
+        """Every version of a feature view in the registry: see `get_feature_view`."""
+        registry = self._needs_registry("get_feature_views")
+        views = (self.get_feature_view(name, version) for version in registry.view_versions(name))
+        return [view for view in views if view is not None]
+
+    def search_feature_views(self, *args: Any, **kwargs: Any) -> Any:
+        """Not supported: search is a service of Hopsworks."""
+        raise NotSupportedError(
+            "hops has no search_feature_views: search is a service of Hopsworks"
+        )
+
+    def _needs_registry(self, method: str) -> Registry:
+        if self.registry is None:
+            raise FeatureViewError(
+                f"{method}() needs a registry: give hops.connect the directory that keeps feature "
+                "views, as registry"
+            )
+        return self.registry
+
+    # Transformation functions.
+
+    def create_transformation_function(
+        self, transformation_function: Udf, version: int | None = None
+    ) -> TransformationFunction:
+        """A transformation function to keep in the registry of the connection: its `save`
+        writes it there, under `version` or the next one."""
+        from hops.transformation import TransformationError, TransformationFunction
+        from hops.udf import Udf
+
+        if not isinstance(transformation_function, Udf):
+            raise TransformationError(
+                f"{transformation_function!r} is not a function made with hops.udf"
+            )
+        if version is None and transformation_function.name in _builtin_functions():
+            # Version 1 of that name comes with the library.
+            taken = (
+                self.registry.read_functions(transformation_function.name) if self.registry else ()
+            )
+            version = max(taken, default=1) + 1
+        return TransformationFunction(
+            transformation_function, version=version, registry=self.registry
+        )
+
+    def get_transformation_function(self, name: str, version: int | None = None) -> Any:
+        """A transformation function by its name: one of the registry, or one of
+        `hops.builtin_transformations`, which have version 1. Without a version it is the only
+        one, or a list when there are several or none, as in Hopsworks.
+
+        This runs the code of a function from the registry."""
+        found = {}
+        builtin = _builtin_functions().get(name)
+        if self.registry is not None:
+            found = self._registered_functions(name)
+        if builtin is not None:
+            found[1] = builtin
+        if version is not None:
+            if version not in found:
+                raise FeatureViewError(
+                    f"there is no transformation function {name}, version {version}; its versions "
+                    f"are {sorted(found)}"
+                )
+            return found[version]
+        functions = [found[number] for number in sorted(found)]
+        return functions[0] if len(functions) == 1 else functions
+
+    def get_transformation_functions(self) -> list[TransformationFunction]:
+        """Every transformation function of the registry and of
+        `hops.builtin_transformations`."""
+        functions = list(_builtin_functions().values())
+        for name in self.registry.function_names() if self.registry is not None else ():
+            registered = self._registered_functions(name)
+            functions += [registered[version] for version in sorted(registered)]
+        return functions
+
+    def _registered_functions(self, name: str) -> dict[int, TransformationFunction]:
+        from hops.transformation import TransformationFunction
+        from hops.udf import Udf
+
+        return {
+            version: TransformationFunction(
+                Udf.from_dict(document), version=version, registry=self.registry
+            )
+            for version, document in self.registry.read_functions(name).items()
+        }
 
     def load_feature_view(self, path: str | os.PathLike[str]) -> FeatureView:
         """Reads a feature view from a file that `FeatureView.save` wrote, to read through
@@ -357,10 +584,14 @@ class Connection:
         A table whose definition the server does not give, because it has no schema call or
         the user lacks SELECT on a column, is not compared, with a warning.
         """
+        with open(path, encoding="utf-8") as file:
+            document = json.load(file)
+        return self._loaded_view(document, os.fspath(path))
+
+    def _loaded_view(self, document: Mapping[str, Any], place: str) -> FeatureView:
         from hops.feature_view import FeatureView
 
-        with open(path, encoding="utf-8") as file:
-            view = FeatureView.from_dict(json.load(file), connection=self)
+        view = FeatureView.from_dict(document, connection=self)
         for table in view.query.tables:
             name = f"{table.database}.{table.name}"
             try:
@@ -372,7 +603,7 @@ class Connection:
             if text is None:
                 warnings.warn(
                     f"table {name} is not compared with the one on the server: {reason}",
-                    stacklevel=2,
+                    stacklevel=3,
                 )
                 continue
             definition = json.loads(text)
@@ -382,7 +613,20 @@ class Connection:
                 differences = ["it has no primary key"]
             if differences:
                 raise FeatureViewError(
-                    f"table {name} is not as the feature view in {os.fspath(path)} was saved "
+                    f"table {name} is not as the feature view in {place} was saved "
                     f"with: {'; '.join(differences)}"
                 )
         return view
+
+
+def _builtin_functions() -> dict[str, TransformationFunction]:
+    from hops import builtin_transformations
+    from hops.transformation import TransformationFunction
+    from hops.udf import Udf
+
+    return {
+        # A copy: `alias` changes a function in place.
+        name: TransformationFunction(copy.copy(function), version=1)
+        for name, function in vars(builtin_transformations).items()
+        if isinstance(function, Udf)
+    }

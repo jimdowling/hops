@@ -9,7 +9,7 @@ table takes the place of a feature group.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -496,6 +496,65 @@ def _resolve_filter(filter_: Filter, draft: _Draft, drafts: list[_Draft]) -> Fil
     except errors.LiteralError as err:
         table = drafts[column.node_id].table.name
         raise errors.LiteralError(f"filter on {table}.{column.name}: {err}") from err
+
+
+class FilterScope:
+    """Resolves a filter that is written for a query that was resolved
+    before, as if it were the filter of its outermost query.
+
+    `equals` is a copy of `query` with the same joins: a feature taken from
+    either is told by the join it was taken from.
+    """
+
+    def __init__(self, query: Query, equals: Query) -> None:
+        self._drafts: list[_Draft] = []
+        _walk(query, None, None, self._drafts, ())
+        others: list[_Draft] = []
+        _walk(equals, None, None, others, ())
+        self._taken_from: list[tuple[Any, _Draft]] = [
+            (occurrence, node)
+            for drafts in (self._drafts, others)
+            for node, draft in zip(self._drafts, drafts)
+            for occurrence in (draft.join, draft.query)
+            if occurrence is not None
+        ]
+
+    def bind(self, condition: Filter | Logic) -> FilterNode:
+        """Raises `AmbiguousFeatureError` for a feature that was taken from
+        another join of its table than the first, or from another query that
+        does not say which join of several is meant."""
+        if isinstance(condition, Filter):
+            condition = Logic(Logic.SINGLE, left_f=condition)
+        elif not isinstance(condition, Logic):
+            raise TypeError(f"extra_filter is a Filter or a Logic, not {type(condition).__name__}")
+        root = self._drafts[0]
+        for feature in _filtered_features(condition):
+            if feature.table is None or feature._occurrence is None:
+                continue
+            key = (feature.table.database, feature.table.name)
+            nodes = [draft for draft in self._drafts if draft.table_key == key]
+            if len(nodes) < 2:
+                continue
+            named = [node for each, node in self._taken_from if each is feature._occurrence]
+            if not named or any(node is not _owner(feature, root, self._drafts) for node in named):
+                raise errors.AmbiguousFeatureError(
+                    f"feature {feature.name!r} is of table {feature.table.name}, which the query "
+                    "joins more than once, and a filter on the result reads its first "
+                    "occurrence; write the filter on the query of the join that is meant, "
+                    "before the feature view is made"
+                )
+        return _resolve_logic(condition, root, self._drafts)
+
+
+def _filtered_features(logic: Logic) -> Iterator[Feature]:
+    for side in (logic._left_f, logic._right_f):
+        if side is not None:
+            yield side._feature
+            if isinstance(side._value, Feature):
+                yield side._value
+    for side in (logic._left_l, logic._right_l):
+        if side is not None:
+            yield from _filtered_features(side)
 
 
 def _condition(

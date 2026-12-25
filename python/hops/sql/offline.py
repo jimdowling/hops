@@ -80,9 +80,9 @@ def generate(
             # before it. Ported from QueryController.appendEventTimeFilter.
             history_start = start.value
         else:
-            query = _with_root_filter(query, start)
+            query = with_root_filter(query, start)
     if end_time is not None:
-        query = _with_root_filter(query, _event_time_bound(query, "LESS_THAN", end_time))
+        query = with_root_filter(query, _event_time_bound(query, "LESS_THAN", end_time))
     if now is None:
         now = datetime.now(timezone.utc)
     if now.tzinfo is not None:
@@ -148,7 +148,7 @@ def _project(query: ResolvedQuery, names: Collection[str]) -> ResolvedQuery:
     return replace(query, features=kept)
 
 
-def _with_root_filter(query: ResolvedQuery, condition: FilterNode) -> ResolvedQuery:
+def with_root_filter(query: ResolvedQuery, condition: FilterNode) -> ResolvedQuery:
     """Ported from QueryController.appendFilter."""
     current = query.root.filter
     root = replace(

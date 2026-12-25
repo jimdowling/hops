@@ -29,14 +29,14 @@ def view(**roles):
     query = labels.select(["user_id", "ts", "is_fraud"]).join(
         customers.select(["country", "tier"]), on=["user_id"]
     )
-    return hops.FeatureView("fraud", 1, query, **roles)
+    return hops.FeatureView("fraud", query, 1, **roles)
 
 
 def test_roles_split_the_features():
     fv = view(labels=["is_fraud"], inference_helper_columns=["tier"])
     assert [f.name for f in fv.features] == ["user_id", "ts", "is_fraud", "country", "tier"]
     assert [f.name for f in fv.vector_features] == ["user_id", "ts", "country"]
-    assert fv.labels == ("is_fraud",)
+    assert fv.labels == ["is_fraud"]
 
 
 def test_a_role_must_name_a_feature():
@@ -59,14 +59,14 @@ def test_round_trip():
 def test_version_is_a_positive_integer():
     labels, _ = tables()
     with pytest.raises(FeatureViewError):
-        hops.FeatureView("fraud", 0, labels.select(["is_fraud"]))
+        hops.FeatureView("fraud", labels.select(["is_fraud"]), 0)
 
 
 def test_a_view_keeps_the_query_it_was_made_with():
     labels, customers = tables()
     joined = customers.select(["country", "tier"])
     query = labels.select(["user_id", "ts", "is_fraud"]).join(joined, on=["user_id"])
-    fv = hops.FeatureView("fraud", 1, query)
+    fv = hops.FeatureView("fraud", query, 1)
     saved = fv.to_dict()
 
     query.filter(labels.is_fraud == 1)

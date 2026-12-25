@@ -36,7 +36,14 @@ KINDS = (
     "other",
 )
 
-_INTEGER_BITS = {"tinyint": 8, "smallint": 16, "mediumint": 24, "int": 32, "integer": 32, "bigint": 64}
+_INTEGER_BITS = {
+    "tinyint": 8,
+    "smallint": 16,
+    "mediumint": 24,
+    "int": 32,
+    "integer": 32,
+    "bigint": 64,
+}
 _TYPE = re.compile(r"^\s*([a-z ]+?)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\s*(unsigned)?\s*$")
 
 
@@ -196,7 +203,9 @@ class TableSchema:
             raise ValueError(f"{self.database}.{self.table}: a column name is used twice")
         for key in self.primary_key:
             if key not in by_name:
-                raise ValueError(f"{self.database}.{self.table}: no column {key!r} for the primary key")
+                raise ValueError(
+                    f"{self.database}.{self.table}: no column {key!r} for the primary key"
+                )
         if not self.primary_key:
             raise ValueError(f"{self.database}.{self.table}: a table needs a primary key")
         object.__setattr__(self, "_by_name", by_name)
@@ -294,7 +303,12 @@ class TableSchema:
             ],
             "primaryKey": list(self.primary_key),
             "indexes": [
-                {"name": i.name, "columns": list(i.columns), "ordered": i.ordered, "unique": i.unique}
+                {
+                    "name": i.name,
+                    "columns": list(i.columns),
+                    "ordered": i.ordered,
+                    "unique": i.unique,
+                }
                 for i in self.indexes
             ],
         }

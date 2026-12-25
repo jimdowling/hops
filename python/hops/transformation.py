@@ -24,11 +24,11 @@ from __future__ import annotations
 import copy
 import logging
 import warnings
-from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from graphlib import CycleError, TopologicalSorter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -41,6 +41,9 @@ from hops.udf import (
     TransformationStatistics,
     Udf,
 )
+
+if TYPE_CHECKING:
+    from hops.registry import Registry
 
 __all__ = [
     "MAX_DISTINCT_VALUES",
@@ -56,6 +59,10 @@ __all__ = [
     "compute_statistics",
     "default_output_names",
 ]
+
+# The function whose number of outputs is the number of distinct values its
+# feature has in the training data. Hopsworks tells it by its name too.
+ONE_HOT_ENCODER = "one_hot_encoder"
 
 _logger = logging.getLogger(__name__)
 
@@ -77,18 +84,86 @@ class TransformedFeature:
     type: str | None
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class TransformationFunction:
     """A `Udf` in a feature view: the function, its kind, `MODEL_DEPENDENT` or
     `ON_DEMAND`, and the names of its outputs there."""
 
     udf: Udf
-    kind: str
-    output_names: tuple[str, ...]
+    kind: str = MODEL_DEPENDENT
+    output_names: tuple[str, ...] = ()
+    # Of a function that is kept in a registry, or that comes with the library.
+    version: int | None = None
+    registry: Registry | None = None
 
     @property
     def name(self) -> str:
         return self.udf.name
+
+    def __call__(self, *features: str) -> TransformationFunction:
+        """A copy bound to other features: see `Udf.__call__`."""
+        return replace(self, udf=self.udf(*features))
+
+    def alias(self, *names: str) -> TransformationFunction:
+        """Names the outputs: see `Udf.alias`."""
+        self.udf.alias(*names)
+        return self
+
+    @property
+    def transformation_context(self) -> dict[str, Any]:
+        return self.udf.transformation_context
+
+    @transformation_context.setter
+    def transformation_context(self, context: Mapping[str, Any]) -> None:
+        self.udf.transformation_context = context
+
+    def executor(
+        self, statistics: Any = None, context: Mapping[str, Any] | None = None, online: bool = False
+    ) -> Any:
+        """See `Udf.executor`."""
+        return self.udf.executor(statistics, context, online)
+
+    def execute(self, *args: Any) -> Any:
+        """See `Udf.execute`."""
+        return self.udf.execute(*args)
+
+    def save(self) -> None:
+        """Keeps the function in the registry of the connection it was made
+        with, and gives it its version."""
+        if self.registry is None:
+            raise TransformationError(
+                "the function has no registry to be saved in: make it with "
+                "create_transformation_function of a connection that has one"
+            )
+        version = self.registry.add_function(self.name, self.version, self.udf.to_dict())
+        self.version = version
+
+    def delete(self) -> None:
+        """Removes the function from the registry. Feature views that use it
+        keep their own copy of it."""
+        if self.registry is None or self.version is None:
+            raise TransformationError(f"{self!r} is not a saved transformation function")
+        self.registry.delete_function(self.name, self.version)
+
+    # The names of Hopsworks for the above.
+
+    @property
+    def hopsworks_udf(self) -> Udf:
+        return self.udf
+
+    @property
+    def transformation_type(self) -> str:
+        return self.kind
+
+    @property
+    def output_column_names(self) -> list[str]:
+        return list(self.output_names)
+
+    @property
+    def needs_categories(self) -> bool:
+        """Whether the outputs are not known, because they are one for each
+        distinct value of the training data and no statistics are there."""
+        return self.udf.name == ONE_HOT_ENCODER and not self.output_names
 
     def to_dict(self) -> dict[str, Any]:
         """As `Udf.to_dict`, with the output names the view gave."""
@@ -264,6 +339,94 @@ class TransformationGraph:
     def __len__(self) -> int:
         return len(self._nodes)
 
+    # The forms below are ported from TransformationExecutionDAG._visualize.
+
+    def _ends(self) -> tuple[list[str], dict[TransformationFunction, list[str]], list[str]]:
+        """The inputs that no function gives, the outputs of each function
+        that are kept, and the inputs that are kept."""
+        dropped = {name for function in self._nodes for name in function.udf.dropped}
+        read = {name for function in self._nodes for name in function.udf.features}
+        raw = sorted(read - set(self._producers))
+        kept = {
+            function: [name for name in function.output_names if name not in dropped]
+            for function in self._nodes
+        }
+        return raw, kept, [name for name in raw if name not in dropped]
+
+    def __str__(self) -> str:
+        if not self._nodes:
+            return "Transformation Execution DAG (empty)"
+        arrow = "       \u2502\n       \u25bc"
+        raw, kept, passed = self._ends()
+        lines = ["Transformation Execution DAG", "\u2550" * 35, ""]
+        if raw:
+            lines += [f"Input Features: {', '.join(raw)}", arrow]
+        depths: dict[TransformationFunction, int] = {}
+        for function in self._nodes:
+            before = [depths[each] for each in self._dependencies[function]]
+            depths[function] = max(before, default=-1) + 1
+        for depth in range(max(depths.values()) + 1):
+            if depth:
+                lines.append(arrow)
+            for function in self._nodes:
+                if depths[function] == depth:
+                    line = f"  {function.name} (mode: {function.udf.mode})"
+                    if function.udf.dropped:
+                        line += f"  [drops: {', '.join(function.udf.dropped)}]"
+                    lines.append(line)
+        outputs = passed + [name for names in kept.values() for name in names]
+        if outputs:
+            lines += [arrow, f"Output Features: {', '.join(outputs)}"]
+        return "\n".join(lines)
+
+    def mermaid(self, orient: str = "LR") -> str:
+        """The source of a Mermaid flowchart of the functions."""
+        raw, kept, _ = self._ends()
+        nodes = {function: f"n{index}" for index, function in enumerate(self._nodes)}
+        lines = [f"flowchart {orient}"]
+        if raw:
+            lines.append('    input(["<b>Input Features</b>"])')
+        lines += [f'    {node}("<b>{function.name}</b>")' for function, node in nodes.items()]
+        if any(kept.values()):
+            lines.append('    output(["<b>Output Features</b>"])')
+
+        def edge(start: str, names: Sequence[str], end: str) -> None:
+            if names:
+                label = ", ".join(names).replace('"', "&quot;")
+                lines.append(f'    {start} -->|"{label}"| {end}')
+
+        for function, node in nodes.items():
+            read = function.udf.features
+            edge("input", [name for name in read if name in raw], node)
+            for other in self._dependencies[function]:
+                edge(nodes[other], [name for name in other.output_names if name in read], node)
+            edge(node, kept[function], "output")
+        return "\n".join(lines)
+
+    def show(self, mode: str = "auto", orient: str = "LR") -> None:
+        modes = ("auto", "text", "mermaid")
+        if mode not in modes:
+            raise ValueError(f"Invalid mode '{mode}'. Must be one of {modes}.")
+        notebook = _in_notebook()
+        if mode == "text" or (mode == "auto" and not notebook):
+            print(self)
+            return
+        text = f"```mermaid\n{self.mermaid(orient)}\n```"
+        if notebook:
+            from IPython.display import Markdown, display
+
+            display(Markdown(text))
+        else:
+            print(text)
+
+
+def _in_notebook() -> bool:
+    try:
+        from IPython import get_ipython
+    except ImportError:
+        return False
+    return type(get_ipython()).__name__ in ("ZMQInteractiveShell", "Shell")
+
 
 class Transformations:
     """The transformation functions of a feature view.
@@ -302,12 +465,21 @@ class Transformations:
         self._inference_helpers = frozenset(inference_helper_columns)
         self._training_helpers = frozenset(training_helper_columns)
         self._helpers = self._inference_helpers | self._training_helpers
+        self._given = (tuple(transformation_functions), tuple(on_demand_functions))
         self._statistics: dict[str, dict[str, Any]] = {}
+        self._build()
 
+    def _build(self) -> None:
+        """Binds the functions. Done again when the statistics change, where
+        the outputs of a function depend on them."""
+        transformation_functions, on_demand_functions = self._given
         on_demand = [_bind(function, ON_DEMAND) for function in on_demand_functions]
         model_dependent = [
-            _bind(function, MODEL_DEPENDENT) for function in transformation_functions
+            _bind(function, MODEL_DEPENDENT, self._statistics)
+            for function in transformation_functions
         ]
+        # Ported from FeatureView._sort_transformation_functions.
+        model_dependent.sort(key=_first_output_name)
         self._on_demand = TransformationGraph(on_demand, self._types)
         self._model_dependent = TransformationGraph(
             model_dependent, {*self._types, *self._on_demand.outputs}
@@ -430,6 +602,24 @@ class Transformations:
         """The on-demand functions, in the order they were given."""
         return self._on_demand.functions
 
+    @property
+    def model_dependent_graph(self) -> TransformationGraph:
+        return self._model_dependent
+
+    @property
+    def on_demand_graph(self) -> TransformationGraph:
+        return self._on_demand
+
+    def callable(self, function: TransformationFunction) -> Callable[..., Any]:
+        """One of the functions as a function of its inputs, with the
+        statistics it has here."""
+        udf = function.udf
+        statistics = {
+            argument: self._statistics.get(feature, {})
+            for argument, feature in zip(udf.statistics_arguments, udf.statistics_features)
+        }
+        return udf.executor(statistics, online=True).execute
+
     def __len__(self) -> int:
         return len(self._on_demand) + len(self._model_dependent)
 
@@ -462,20 +652,34 @@ class Transformations:
         helpers = self._inference_helpers if online else self._helpers
         return tuple(name for name in self._types if name in read and name in helpers)
 
-    def columns(self, names: Sequence[str], *, transform: bool = True) -> list[str]:
+    def columns(
+        self, names: Sequence[str], *, transform: bool = True, on_demand: bool = True
+    ) -> list[str]:
         """The columns of data that had the columns `names`, once the
         functions have run: the features, and after them the labels when
         `names` has the labels of the view. Helper columns are left out.
-        Without `transform` only the on-demand functions run.
+        Without `transform` the model-dependent functions do not run, and
+        without `on_demand` the on-demand ones do not.
         """
+        if transform:
+            for function in self._serving.functions:
+                if function.needs_categories:
+                    raise TransformationError(
+                        f"the outputs of {function.name} are one for each distinct value of "
+                        f"{function.udf.features[0]!r} in the training data, and its statistics "
+                        "are not fitted: read training data, or choose a training dataset "
+                        "version with init_serving or init_batch_scoring"
+                    )
         given = [name for name in names if name not in self._helpers]
-        result = self._on_demand.layout([name for name in given if name not in self._labels])
+        result = [name for name in given if name not in self._labels]
+        if on_demand:
+            result = self._on_demand.layout(result)
         if transform:
             result = self._serving.layout(result)
         if self._has_labels(names):
             # The features come in the order a feature vector has them, which
             # the graph without the label functions gives.
-            every = self._on_demand.layout(given)
+            every = self._on_demand.layout(given) if on_demand else given
             if transform:
                 every = self._model_dependent.layout(every)
             result += [name for name in every if name in self._label_names]
@@ -523,7 +727,20 @@ class Transformations:
                     '{"amount": {"mean": 3.0, "std_dev": 1.5}}'
                 )
             given[name] = dict(values)
-        self._statistics = given
+        self._set_statistics(given)
+
+    def _set_statistics(self, statistics: dict[str, dict[str, Any]]) -> None:
+        self._statistics = statistics
+        if any(function.udf.name == ONE_HOT_ENCODER for function in self.transformation_functions):
+            self._build()
+
+    def bound(self, statistics: Mapping[str, Mapping[str, Any]] | None) -> Transformations:
+        """The same functions with other statistics, as another object: what
+        one training dataset was fitted with does not reach the reads of
+        another."""
+        other = copy.copy(self)
+        other.statistics = statistics
+        return other
 
     def fit(
         self, data: Any, *, raw: bool = False, context: Mapping[str, Any] | None = None
@@ -564,9 +781,11 @@ class Transformations:
                         f"columns are {table.column_names}"
                     )
             if index < fitting[-1]:
+                # Nothing reads the outputs of one that needs its categories first.
+                stage = [function for function in stage if not function.needs_categories]
                 self._check_inputs(stage, source, set(store))
                 self._run(stage, source, store, False, statistics, context)
-        self._statistics = statistics
+        self._set_statistics(statistics)
         return self.statistics
 
     def apply_rows(
@@ -577,6 +796,7 @@ class Transformations:
         entries: Sequence[Mapping[str, Any]] | None = None,
         context: Mapping[str, Any] | None = None,
         transform: bool = True,
+        on_demand: bool = True,
         online: bool = True,
     ) -> list[dict[str, Any]]:
         """Applies the functions to rows, as feature vectors are read online,
@@ -587,7 +807,8 @@ class Transformations:
         entry in `entries`. `request_parameters` is one dict for all rows or a
         list with one for each row; a parameter with the name of a column of
         the result replaces the column's value. Without `transform` only the
-        on-demand functions run.
+        on-demand functions run, and without `on_demand` only the
+        model-dependent ones.
 
         With `online`, a function in default mode runs as a python function,
         and a pandas function is called once for each row, as in Hopsworks: a
@@ -605,7 +826,16 @@ class Transformations:
             return rows
         parameters = _per_row(request_parameters, len(rows))
         source = _RowSource(rows, parameters, entries)
-        columns, store = self._apply(source, list(rows[0]), transform, online, context)
+        columns, store = self._apply(source, list(rows[0]), transform, online, context, on_demand)
+        return self._rows(rows, parameters, columns, store)
+
+    @staticmethod
+    def _rows(
+        rows: Sequence[Mapping[str, Any]],
+        parameters: Sequence[Mapping[str, Any]] | None,
+        columns: Sequence[str],
+        store: Mapping[str, pa.Array],
+    ) -> list[dict[str, Any]]:
         values = {name: store[name].to_pylist() for name in columns if name in store}
         result = []
         for index, row in enumerate(rows):
@@ -653,6 +883,65 @@ class Transformations:
             names=columns,
         )
 
+    def execute(
+        self,
+        kind: str,
+        data: Any,
+        *,
+        online: bool = False,
+        context: Mapping[str, Any] | None = None,
+        request_parameters: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    ) -> Any:
+        """Applies the functions of one kind to `data`, a dict, a list of
+        dicts, or a pandas or polars DataFrame, and returns the same type.
+        Every column of the data is kept that no function drops or replaces.
+        A request parameter replaces the column of its name.
+
+        Ported from TransformationFunctionEngine._apply_transformation_functions.
+        """
+        graph = self._on_demand if kind == ON_DEMAND else self._model_dependent
+        if not len(graph):
+            return data
+        store: dict[str, pa.Array] = {}
+        if isinstance(data, (Mapping, list, tuple)):
+            rows = [data] if isinstance(data, Mapping) else list(data)
+            if not rows:
+                return data
+            parameters = _per_row(request_parameters, len(rows))
+            source: _Source = _RowSource(rows, parameters, None)
+            self._check_inputs(graph.nodes, source, set())
+            self._run(graph.nodes, source, store, online, self._statistics, context)
+            names = dict.fromkeys(rows[0])
+            for given in parameters or ():
+                names.update(dict.fromkeys(given))
+            result = self._rows(rows, parameters, graph.layout(list(names)), store)
+            return result[0] if isinstance(data, Mapping) else result
+        table = _as_table(data)
+        parameters = _per_row(request_parameters, table.num_rows)
+        for name in dict.fromkeys(name for given in parameters or () for name in given):
+            values = pa.array([given.get(name) for given in parameters])
+            if name in table.column_names:
+                table = table.set_column(table.column_names.index(name), name, values)
+            else:
+                table = table.append_column(name, values)
+        source = _TableSource(table)
+        self._check_inputs(graph.nodes, source, set())
+        self._run(graph.nodes, source, store, online, self._statistics, context)
+        columns = graph.layout(table.column_names)
+        result = pa.Table.from_arrays(
+            [store[name] if name in store else table.column(name) for name in columns],
+            names=columns,
+        )
+        if isinstance(data, pa.Table):
+            return result
+        if type(data).__module__.split(".")[0] == "polars":
+            import polars
+
+            return polars.from_arrow(result)
+        frame = result.to_pandas()
+        frame.index = data.index
+        return frame
+
     def _apply(
         self,
         source: _Source,
@@ -660,15 +949,16 @@ class Transformations:
         transform: bool,
         online: bool,
         context: Mapping[str, Any] | None,
+        on_demand: bool = True,
     ) -> tuple[list[str], dict[str, pa.Array]]:
-        functions = [*self._on_demand.nodes]
+        functions = [*self._on_demand.nodes] if on_demand else []
         if transform:
             graph = self._model_dependent if self._has_labels(names) else self._serving
             functions += graph.nodes
         self._check_inputs(functions, source, set())
         store: dict[str, pa.Array] = {}
         self._run(functions, source, store, online, self._statistics, context)
-        return self.columns(names, transform=transform), store
+        return self.columns(names, transform=transform, on_demand=on_demand), store
 
     @staticmethod
     def _check_inputs(
@@ -710,6 +1000,8 @@ class Transformations:
             # A function can write to a context it was not given one for, and
             # the next function must not see that.
             passed = {} if context is None else context
+            if not passed:
+                passed = udf.transformation_context or passed
             mode = udf.resolved_mode(online)
             if mode == "python":
                 outputs = _run_python(function, inputs, given, passed)
@@ -720,7 +1012,18 @@ class Transformations:
             store.update(zip(function.output_names, outputs))
 
 
-def _bind(function: Any, kind: str) -> TransformationFunction:
+def _first_output_name(function: TransformationFunction) -> str:
+    if function.output_names:
+        return function.output_names[0]
+    given = function.udf.output_names
+    return given[0] if given else f"{function.name}_{'_'.join(function.udf.features)}_"
+
+
+def _bind(
+    function: Any, kind: str, statistics: Mapping[str, Mapping[str, Any]] | None = None
+) -> TransformationFunction:
+    if isinstance(function, TransformationFunction):
+        function = function.udf
     if not isinstance(function, Udf):
         raise TransformationError(
             f"{function!r} is not a transformation function: define one with the decorator hops.udf"
@@ -732,9 +1035,36 @@ def _bind(function: Any, kind: str) -> TransformationFunction:
             "model-dependent function can read"
         )
     function = copy.copy(function)
+    if function.name == ONE_HOT_ENCODER and kind == MODEL_DEPENDENT:
+        return _bind_one_hot(function, statistics or {})
     return TransformationFunction(
         function, kind, function.output_names or default_output_names(function, kind)
     )
+
+
+def _bind_one_hot(
+    function: Udf, statistics: Mapping[str, Mapping[str, Any]]
+) -> TransformationFunction:
+    """With one output for each distinct value in the statistics of its
+    feature, or without outputs while there are none. A name given with
+    `alias` starts the names of the outputs.
+    Ported from HopsworksUdf._update_return_type_one_hot."""
+    [feature] = function.features
+    if feature not in statistics:
+        return TransformationFunction(function, MODEL_DEPENDENT, ())
+    categories = statistics[feature].get("unique_values")
+    if categories is None:
+        raise TransformationError(
+            f"{function.name} needs the distinct values of {feature!r}, which its statistics do "
+            f"not list: they are kept for at most {MAX_DISTINCT_VALUES} values"
+        )
+    function._return_types = function.return_types[:1] * len(categories)
+    names = function.output_names
+    if names is None:
+        names = default_output_names(function, MODEL_DEPENDENT) if categories else ()
+    elif len(categories) != 1:
+        names = tuple(f"{names[0]}_{index}" for index in range(len(categories)))
+    return TransformationFunction(function, MODEL_DEPENDENT, names)
 
 
 def _output_types(graph: TransformationGraph) -> dict[str, str]:
@@ -821,12 +1151,16 @@ def compute_statistics(values: pa.Array | pa.ChunkedArray) -> dict[str, Any]:
 
     For numbers: `min`, `max`, `sum`, `mean` and `std_dev`, the sample
     standard deviation, which needs two values. Those of a decimal are
-    computed from its values as doubles. `count` and `std_dev` are those of
-    the statistics Hopsworks computes with pandas.
+    computed from its values as doubles. `percentiles` are the 99 values from
+    the first percentile to the 99th, interpolated linearly. `count`,
+    `std_dev` and `percentiles` are those of the statistics Hopsworks computes
+    with pandas.
 
-    For integers, strings and booleans: `exact_num_distinct_values`, and
-    `unique_values`, the distinct values in ascending order, when there are at
-    most `MAX_DISTINCT_VALUES` of them.
+    For integers, strings and booleans: `exact_num_distinct_values`, and when
+    there are at most `MAX_DISTINCT_VALUES` of them, `unique_values`, the
+    distinct values in ascending order, and `histogram`, a list of dicts with
+    each `value`, its `count` and its share of all rows, `ratio`, the most
+    frequent first and those of one count in ascending order.
 
     A statistic without a value, as the mean of no values, is left out.
     """
@@ -856,11 +1190,22 @@ def compute_statistics(values: pa.Array | pa.ChunkedArray) -> dict[str, Any]:
         for name, value in computed.items():
             if value is not None:
                 statistics[name] = value if isinstance(value, int) else float(value)
+        if count:
+            fractions = [(index + 1) / 100 for index in range(99)]
+            statistics["percentiles"] = pc.quantile(numbers, q=fractions).to_pylist()
     if pa.types.is_integer(kind) or pa.types.is_boolean(kind) or _is_string(kind):
         distinct = pc.unique(array.drop_null())
         statistics["exact_num_distinct_values"] = len(distinct)
         if len(distinct) <= MAX_DISTINCT_VALUES:
-            statistics["unique_values"] = sorted(distinct.to_pylist())
+            counted = sorted(
+                (item["values"], item["counts"])
+                for item in pc.value_counts(array.drop_null()).to_pylist()
+            )
+            statistics["unique_values"] = [value for value, _ in counted]
+            statistics["histogram"] = [
+                {"value": value, "count": times, "ratio": times / rows}
+                for value, times in sorted(counted, key=lambda item: -item[1])
+            ]
     return statistics
 
 

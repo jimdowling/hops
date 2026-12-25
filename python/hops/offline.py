@@ -11,6 +11,7 @@ its batch and training data through either.
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -124,12 +125,22 @@ class Offline:
         end_time: Any = None,
         now: datetime | None = None,
         features: Collection[str] | None = None,
+        snapshots: Mapping[TableKey, int | None] | None = None,
     ) -> pa.Table:
         """The rows of `query` as an Arrow table. The arguments are those of
         `hops.sql.offline.generate`. Every table is read at the snapshot it has
         when the read starts, also where the statement reads it more than
-        once; `snapshots` gives them afterwards."""
+        once; the property `snapshots` gives them afterwards.
+
+        With the argument `snapshots`, what that property gave after another
+        read, every table is read at the snapshot of that read. Raises
+        `hops.errors.SnapshotError` for one that is not there any more."""
         relations = self._lookup(node.table for node in query.nodes)
+        if snapshots is not None:
+            relations = {
+                key: self._at_snapshot(key, relation, snapshots)
+                for key, relation in relations.items()
+            }
         statement = generate(
             query,
             self.dialect,
@@ -142,6 +153,32 @@ class Offline:
         result = self.execute(statement)
         self._snapshots = {key: relation.snapshot for key, relation in relations.items()}
         return result
+
+    def _at_snapshot(
+        self, key: TableKey, relation: Relation, snapshots: Mapping[TableKey, int | None]
+    ) -> Relation:
+        name = ".".join(key)
+        if key not in snapshots:
+            raise errors.SnapshotError(f"no snapshot is recorded for table {name}")
+        snapshot = snapshots[key]
+        if snapshot is None:
+            # A table that has snapshots now had none then: it was empty.
+            return (
+                relation
+                if relation.snapshot is None
+                else replace(relation, snapshot=None, empty=True)
+            )
+        if snapshot == relation.snapshot:
+            return relation
+        if not self._has_snapshot(relation, snapshot):
+            raise errors.SnapshotError(
+                f"snapshot {snapshot} of table {name} is not in its offline copy any more: "
+                "snapshots that have expired cannot be read"
+            )
+        return replace(relation, snapshot=snapshot, empty=False)
+
+    def _has_snapshot(self, relation: Relation, snapshot: int) -> bool:
+        return False
 
     def close(self) -> None:
         if self._connection is not None:
@@ -283,6 +320,13 @@ class CatalogOffline(Offline):
         if not newest:
             return Relation(parts, self._modes[key], empty=True)
         return Relation(parts, self._modes[key], int(newest[0][0]))
+
+    def _has_snapshot(self, relation: Relation, snapshot: int) -> bool:
+        name = ".".join(quote_identifier(part, DUCKDB.name) for part in relation.parts)
+        found = self.connection.sql(
+            f"SELECT 1 FROM iceberg_snapshots({name}) WHERE snapshot_id = {int(snapshot)}"
+        ).fetchall()
+        return bool(found)
 
 
 class TableOffline(Offline):

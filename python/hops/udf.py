@@ -64,16 +64,19 @@ COMPUTED_STATISTICS = (
     "sum",
     "mean",
     "std_dev",
+    "percentiles",
     "exact_num_distinct_values",
     "unique_values",
+    "histogram",
 )
 
 
 class FeatureStatistics:
     """The statistics of one feature, read as attributes: `mean`, `std_dev`,
     `min`, `max`, `sum`, `count` (the values that are not missing),
-    `num_null_values`, `num_non_null_values`, `completeness`,
-    `exact_num_distinct_values` and `unique_values`.
+    `num_null_values`, `num_non_null_values`, `completeness`, `percentiles`
+    (99 values, the first percentile at index 0), `exact_num_distinct_values`,
+    `unique_values` and `histogram`.
 
     One that was not computed for the feature is None. Statistics set from a
     dict can carry other names, which read the same way; a name that was
@@ -228,6 +231,7 @@ class Udf:
         self._features = self._arguments
         self._dropped_arguments = _dropped(drop, self._arguments, self._name)
         self._output_names: tuple[str, ...] | None = None
+        self._context: dict[str, Any] = {}
         # Read now: the file can change before the function is saved.
         self._written = _written(function)
         self._source: str | None = None
@@ -288,6 +292,46 @@ class Udf:
         outputs."""
         return self._output_names
 
+    @property
+    def transformation_context(self) -> dict[str, Any]:
+        """The values the function gets as `context` when a read passes no
+        `transformation_context`; one that does replaces them all. Set it on a
+        bound function before the feature view is made. It is saved with the
+        view, so it holds values that have a JSON form."""
+        return dict(self._context)
+
+    @transformation_context.setter
+    def transformation_context(self, context: Mapping[str, Any]) -> None:
+        if not isinstance(context, Mapping):
+            raise TransformationError("the transformation context has to be a dict")
+        self._context = dict(context)
+
+    # The names HopsworksUdf has for what the properties above give.
+
+    @property
+    def function_name(self) -> str:
+        return self._name
+
+    @property
+    def execution_mode(self) -> str:
+        return self._mode
+
+    @property
+    def transformation_features(self) -> list[str]:
+        return list(self._features)
+
+    @property
+    def dropped_features(self) -> list[str]:
+        return list(self.dropped)
+
+    @property
+    def output_column_names(self) -> list[str]:
+        return list(self._output_names or ())
+
+    @property
+    def statistics_required(self) -> bool:
+        return bool(self._statistics_arguments)
+
     def resolved_mode(self, online: bool) -> str:
         """The mode the function runs in: `default` is `python` online and
         `pandas` otherwise."""
@@ -333,24 +377,33 @@ class Udf:
         self._output_names = tuple(names)
         return self
 
-    def execute(
+    def executor(
         self,
-        *arguments: Any,
-        statistics: Mapping[str, Mapping[str, Any]] | None = None,
+        statistics: Mapping[str, Mapping[str, Any]] | TransformationStatistics | None = None,
         context: Mapping[str, Any] | None = None,
-    ) -> Any:
-        """Calls the function as it was written, for testing it: `arguments`
-        are passed on as they are, one per parameter. `statistics` gives the
-        statistics of a parameter by its name, as `{"amount": {"mean": 3.0}}`.
+        online: bool = False,
+    ) -> UdfExecutor:
+        """The function with statistics and a context, for testing it:
+
+            scaled.executor(statistics={"amount": {"mean": 3.0}}).execute(series)
+
+        `statistics` gives the statistics of a parameter by its name. `online`
+        says which of its two forms a function in default mode is tested in;
+        the function is called with the arguments of `execute` as they are.
         """
-        if len(arguments) != len(self._arguments):
-            raise TransformationError(
-                f"{self._name} takes {len(self._arguments)} arguments; {len(arguments)} were given"
-            )
         given = TransformationStatistics(*self._statistics_arguments)
-        for argument, values in (statistics or {}).items():
-            given.set_statistics(argument, values)
-        return self._invoke(arguments, given, dict(context or {}))
+        if isinstance(statistics, TransformationStatistics):
+            given = statistics
+        else:
+            for argument, values in (statistics or {}).items():
+                given.set_statistics(argument, values)
+        return UdfExecutor(self, given, dict(context or self._context), online)
+
+    def execute(self, *arguments: Any) -> Any:
+        """Calls the function as it was written, for testing it: `arguments`
+        are passed on as they are, one per parameter. `executor` gives it
+        statistics and a context."""
+        return self.executor().execute(*arguments)
 
     def _invoke(self, arguments: Sequence[Any], statistics: Any, context: Any) -> Any:
         # By name: a reserved parameter can stand anywhere among the others.
@@ -389,6 +442,7 @@ class Udf:
             "droppedArgumentNames": list(self._dropped_arguments),
             "statisticsArgumentNames": list(self._statistics_arguments),
             "outputColumnNames": None if self._output_names is None else list(self._output_names),
+            "transformationContext": self._context,
         }
 
     @classmethod
@@ -427,6 +481,7 @@ class Udf:
             list(value.get("droppedArgumentNames") or ()), arguments, name
         )
         loaded._output_names = None
+        loaded._context = dict(value.get("transformationContext") or {})
         loaded._written = None
         loaded._source = value["sourceCode"]
         if len(loaded._features) != len(arguments):
@@ -440,6 +495,31 @@ class Udf:
 
     def __repr__(self) -> str:
         return f"{self._name}({', '.join(self._features)})"
+
+
+class UdfExecutor:
+    """A `Udf` with the statistics and the context it is called with. Made by
+    `Udf.executor`."""
+
+    def __init__(
+        self,
+        udf: Udf,
+        statistics: TransformationStatistics,
+        context: Mapping[str, Any],
+        online: bool,
+    ):
+        self._udf = udf
+        self._statistics = statistics
+        self._context = context
+        self.mode = udf.resolved_mode(online)
+
+    def execute(self, *arguments: Any) -> Any:
+        udf = self._udf
+        if len(arguments) != len(udf.arguments):
+            raise TransformationError(
+                f"{udf.name} takes {len(udf.arguments)} arguments; {len(arguments)} were given"
+            )
+        return udf._invoke(arguments, self._statistics, self._context)
 
 
 def _feature_types(return_types: Any) -> tuple[str, ...]:

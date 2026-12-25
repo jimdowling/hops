@@ -1,0 +1,262 @@
+# Copyright 2026 Hopsworks AB
+# SPDX-License-Identifier: Apache-2.0
+"""Feature views, training dataset versions and transformation functions kept
+in the registry of a connection, and read by another one."""
+
+import os
+import threading
+
+import pytest
+
+from hops import errors
+from hops.builtin_transformations import standard_scaler
+from hops.errors import FeatureViewError, TransformationError, VersionWarning
+from hops.registry import Registry
+from hops.transformation import TransformationFunction
+from hops.udf import TransformationStatistics, udf
+from rest_standin import Standin
+from test_feature_view_offline import cases, lake
+
+pytestmark = pytest.mark.filterwarnings("ignore::hops.errors.VersionWarning")
+
+
+@udf(float, drop=["amount"])
+def scaled(amount, statistics=TransformationStatistics("amount")):
+    return (amount - statistics.amount.mean) / statistics.amount.std_dev
+
+
+@udf(int, mode="python")
+def doubled(value):
+    return value * 2
+
+
+@pytest.fixture
+def server():
+    standin = Standin()
+    yield standin
+    standin.close()
+
+
+@pytest.fixture
+def connect(server, tmp_path):
+    """Makes connections to one server with one registry, as two programs have."""
+
+    def made():
+        connection = server.connection()
+        connection.registry, connection.offline = Registry(tmp_path / "registry"), lake()
+        return connection
+
+    return made
+
+
+def query():
+    return cases.select(["case_id", "amount", "is_fraud"])
+
+
+def create(connection, version=None, **given):
+    given = {"labels": ["is_fraud"], "transformation_functions": [scaled], **given}
+    return connection.create_feature_view("fraud", query(), version, **given)
+
+
+def answer(server, times=1):
+    for _ in range(times):
+        server.reply(cases.schema.to_json())
+
+
+class TestViews:
+    def test_another_program_gets_the_view(self, server, connect):
+        fv = create(connect(), 1, description="of chargebacks")
+        answer(server)
+        again = connect().get_feature_view("fraud", 1)
+
+        assert again.to_dict() == fv.to_dict() and again.description == "of chargebacks"
+        assert sorted(again.get_batch_data(transformed=False)["case_id"]) == sorted(
+            fv.get_batch_data(transformed=False)["case_id"]
+        )
+
+    def test_versions_count_up_and_a_warning_says_which(self, connect):
+        connection = connect()
+        assert create(connection).version == 1
+        with pytest.warns(VersionWarning, match="incremented version to `2`") as caught:
+            assert create(connection).version == 2
+        assert caught[0].filename == __file__
+        with pytest.raises(FeatureViewError, match="version 2, exists already"):
+            create(connection, 2)
+
+    def test_one_that_cannot_be_made_takes_no_version(self, connect):
+        connection = connect()
+        with pytest.raises(FeatureViewError, match="not a feature"):
+            create(connection, labels=["no_such"])
+        factor = 2
+
+        @udf(int, mode="python")
+        def closes_over(amount):
+            return amount * factor
+
+        with pytest.raises(TransformationError, match="factor"):
+            create(connection, transformation_functions=[closes_over])
+
+        assert create(connection).version == 1
+
+    def test_getting_what_is_not_there(self, server, connect):
+        connection = connect()
+        assert connection.get_feature_view("fraud", 1) is None
+        assert connection.get_feature_views("fraud") == []
+        create(connection, 1)
+        answer(server)
+        with pytest.warns(VersionWarning, match="defaulting to `1`"):
+            assert connection.get_feature_view("fraud").version == 1
+
+    def test_every_version(self, server, connect):
+        connection = connect()
+        create(connection, 1), create(connection, 3)
+        answer(server, 2)
+
+        assert [fv.version for fv in connection.get_feature_views("fraud")] == [1, 3]
+
+    def test_get_or_create(self, server, connect):
+        connection = connect()
+        first = connection.get_or_create_feature_view("fraud", query(), 1, description="first")
+        answer(server)
+        second = connection.get_or_create_feature_view("fraud", query(), 1, description="second")
+
+        assert first.description == second.description == "first"
+
+    def test_update_and_delete(self, server, connect):
+        connection = connect()
+        fv = create(connection, 1)
+        fv.description = "changed"
+        assert fv.update() is fv
+        answer(server)
+        assert connection.get_feature_view("fraud", 1).description == "changed"
+
+        version, _ = fv.create_training_data()
+        root = connection.registry.path
+        assert os.listdir(f"{root}/training_data") == [f"fraud_1_{version}"]
+        fv.delete()
+        assert connection.get_feature_view("fraud", 1) is None
+        assert os.listdir(f"{root}/training_data") == []
+        assert create(connection, 1).get_training_datasets() == []
+
+    def test_a_changed_table_is_refused(self, server, connect):
+        create(connect(), 1)
+        server.reply(cases.schema.to_json() | {"primaryKey": ["user_id"]})
+
+        with pytest.raises(FeatureViewError, match="in the registry, "):
+            connect().get_feature_view("fraud", 1)
+
+    @pytest.mark.parametrize("name", ["../fraud", "a/b", "", "1st", "x" * 64])
+    def test_a_name_is_no_path(self, connect, name):
+        with pytest.raises(FeatureViewError):
+            connect().get_feature_view(name, 1)
+
+    def test_a_connection_without_a_registry_says_what_it_needs(self, server):
+        connection = server.connection()
+        for call in (
+            lambda: connection.get_feature_view("fraud", 1),
+            lambda: connection.get_feature_views("fraud"),
+            lambda: connection.get_or_create_feature_view("fraud", query(), 1),
+            lambda: create(connection).delete(),
+            lambda: create(connection).update(),
+        ):
+            with pytest.raises(FeatureViewError, match="registry"):
+                call()
+
+    def test_what_belongs_to_a_service_is_refused(self, connect):
+        with pytest.raises(errors.NotSupportedError, match="`logging_enabled`"):
+            create(connect(), logging_enabled=True)
+        with pytest.raises(errors.NotSupportedError, match="search"):
+            connect().search_feature_views("fraud")
+
+
+class TestTrainingDatasets:
+    def test_a_version_made_in_one_program_serves_in_another(self, server, connect):
+        fv = create(connect(), 1)
+        answer(server)
+        other = connect().get_feature_view("fraud", 1)
+        made = fv.train_test_split(0.25, dataframe_type="arrow")
+        other.init_serving(1)
+
+        assert other.statistics == fv.statistics != {}
+        read = other.get_train_test_split(1, dataframe_type="arrow")
+        assert [part.to_pylist() for part in read] == [part.to_pylist() for part in made]
+
+    def test_programs_that_make_versions_at_once_lose_none(self, server, connect):
+        create(connect(), 1)
+        answer(server, 4)
+        views = [connect().get_feature_view("fraud", 1) for _ in range(4)]
+
+        def three(fv):
+            for _ in range(3):
+                fv.training_data(description=str(id(fv)))
+
+        threads = [threading.Thread(target=three, args=(fv,)) for fv in views]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        datasets = views[0].get_training_datasets()
+        assert [each.version for each in datasets] == list(range(1, 13))
+        assert sorted(each.description for each in datasets) == sorted(
+            [str(id(fv)) for fv in views] * 3
+        )
+
+    def test_a_view_that_was_deleted_makes_none(self, server, connect):
+        fv = create(connect(), 1)
+        answer(server)
+        other = connect().get_feature_view("fraud", 1)
+        fv.delete()
+
+        with pytest.raises(FeatureViewError, match="not in the registry any more"):
+            other.training_data()
+
+
+class TestFunctions:
+    def test_a_saved_function_is_found_and_used_on_a_view(self, connect):
+        connection = connect()
+        function = connection.create_transformation_function(doubled)
+        function.save()
+        found = connect().get_transformation_function("doubled")
+
+        assert function.version == found.version == 1
+        assert isinstance(found, TransformationFunction)
+        fv = create(connection, 1, transformation_functions=[found("amount").alias("twice")])
+        batch = fv.get_batch_data()
+        assert (batch["twice"] == batch["amount"] * 2).all()
+
+    def test_several_versions(self, connect):
+        connection = connect()
+        for _ in range(2):
+            connection.create_transformation_function(doubled).save()
+        with pytest.raises(TransformationError, match="version 2, exists already"):
+            connection.create_transformation_function(doubled, version=2).save()
+
+        found = connection.get_transformation_function("doubled")
+        assert [each.version for each in found] == [1, 2]
+        found[0].delete()
+        assert connection.get_transformation_function("doubled").version == 2
+        assert connection.get_transformation_function("no_such") == []
+        with pytest.raises(FeatureViewError, match=r"version 9; its versions are \[2\]"):
+            connection.get_transformation_function("doubled", 9)
+
+    def test_the_built_in_ones_are_version_1(self, server, connect):
+        plain = server.connection()
+        found = plain.get_transformation_function("standard_scaler", 1)
+        found.alias("renamed")
+
+        assert found.version == 1
+        # The one of the module is not the one that was renamed.
+        assert standard_scaler("amount").output_names != ["renamed"]
+        assert len(plain.get_transformation_functions()) == 18
+        with pytest.raises(TransformationError, match="no registry"):
+            plain.create_transformation_function(doubled).save()
+        with pytest.raises(TransformationError, match=r"not a function made with hops\.udf"):
+            plain.create_transformation_function(len)
+
+    def test_all_of_them(self, connect):
+        connection = connect()
+        connection.create_transformation_function(doubled).save()
+
+        names = [each.name for each in connection.get_transformation_functions()]
+        assert names[-1] == "doubled" and len(names) == 19

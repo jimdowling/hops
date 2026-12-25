@@ -36,7 +36,7 @@ The only required dependency is `pyarrow`. The extras add what the optional retu
 | Extra | Installs | For |
 |---|---|---|
 | `pandas` | pandas | `return_type="pandas"`, transformation functions in pandas mode |
-| `polars` | polars | `return_type="polars"` |
+| `polars` | polars | `return_type="polars"`, `dataframe_type="polars"` |
 | `duckdb` | duckdb | offline reads: `get_batch_data`, `training_data`, the splits |
 
 ```bash
@@ -61,13 +61,15 @@ conn = hops.connect(
 )
 ```
 
-`hops.connect(host, user=None, password=None, database=None, *, port=4406, ca_file=None, verify=True, timeout=30.0, batch_size=256)` returns a `Connection`: a pool of connections to one REST server under one login, safe to share between threads.
+`hops.connect(host, user=None, password=None, database=None, *, port=4406, ca_file=None, verify=True, timeout=30.0, batch_size=256, registry=None, offline=None)` returns a `Connection`: a pool of connections to one REST server under one login, safe to share between threads.
 Nothing is sent until the first operation: `conn.ping()` checks the address, and any table operation checks the login.
 `conn.close()` closes it, as does leaving a `with` block.
 
 - `database` is where a table given by name alone is looked for.
 - `timeout`, in seconds, bounds each request from connecting to the last byte of its reply.
 - `batch_size` is the most rows one request carries. A call with more rows is sent as several requests.
+- `registry` is a directory that keeps feature views: see [Keeping views](#keeping-views).
+- `offline` says where the offline copies of the tables are: see [Offline](#offline).
 
 **TLS.** The connection is always TLS, and the login travels with every request as HTTP Basic.
 The server's certificate is verified against the Mozilla root certificates built into the library, or against the certificate authorities in `ca_file`, a PEM file, for a private authority:
@@ -361,7 +363,7 @@ big = (
     .filter((transactions.amount > 100) & transactions.category.isin(["food", "fuel"]))
     .limit(10)
 )
-print(hops.FeatureView("big_spends", 1, big).get_batch_query())
+print(hops.FeatureView("big_spends", big).get_batch_query())
 ```
 
 ```text output
@@ -385,7 +387,7 @@ A query that cannot be turned into statements raises a subclass of `hops.errors.
 with_customer = transactions.select(["customer_id", "ts", "amount"]).join(
     customers.select(["country", "tier"]), on=["customer_id"], join_type="inner", prefix="c_"
 )
-view = hops.FeatureView("transactions_with_customer", 1, with_customer)
+view = hops.FeatureView("transactions_with_customer", with_customer)
 print([feature.name for feature in view.features])
 ```
 
@@ -460,7 +462,7 @@ More rules:
 ### Creating one
 
 ```python
-fv = conn.create_feature_view("customer_spend", version=1, query=per_customer)
+fv = conn.create_feature_view("customer_spend", per_customer, version=1)
 print([feature.name for feature in fv.features])
 print([key.required_serving_key for key in fv.serving_keys if key.required])
 ```
@@ -470,9 +472,11 @@ print([key.required_serving_key for key in fv.serving_keys if key.required])
 ['customer_id']
 ```
 
-`conn.create_feature_view(name, version, query, *, labels=(), inference_helper_columns=(), training_helper_columns=(), transformation_functions=(), on_demand_functions=(), description="", online=True)` resolves the query against the schemas and compiles the view for online reads. It sends nothing.
+`conn.create_feature_view(name, query, version=None, description="", labels=None, inference_helper_columns=None, training_helper_columns=None, transformation_functions=None, *, on_demand_functions=None, online=True)` resolves the query against the schemas and compiles the view for online reads. It sends nothing.
 The view keeps the query as it was then: what is done to the query afterwards does not reach the view.
-A view exists in the program that made it; [Saving and loading a view](#saving-and-loading-a-view) takes it to another.
+Without a `version` it is the next one in the registry, or 1 for a connection without one, and a `hops.errors.VersionWarning` says which.
+
+The methods of a view are those of a Hopsworks feature view, with the same arguments in the same order. The names that need a service of Hopsworks exist and raise `hops.errors.NotSupportedError` with the reason; [Differences from Hopsworks](#differences-from-hopsworks) lists them.
 
 The features of the view are the outputs of the query, in its order, under their output names. Three roles take features out of the feature vector:
 
@@ -486,9 +490,42 @@ The features of the view are the outputs of the query, in its order, under their
 By default a view that cannot be read online is refused when it is made, with a `hops.errors.UnservableError` that says why: a filter on an aggregated or collected table that a RonSQL statement cannot hold (a comparison of a string column, an OR), a collect without its ordered index, nested joins that mix inner and left.
 With `online=False` such a view is made, and its first online read raises that error.
 
+### Keeping views
+
+A connection with a `registry`, a directory, keeps its views there, and programs that share the directory share the views:
+
+```python
+shared = hops.connect(
+    "rdrs.example.com",
+    "feature_reader",
+    password=os.environ["RONDB_PASSWORD"],
+    database="shop",
+    registry="feature_registry",
+)
+shared.create_feature_view("customer_spend", per_customer, version=1)
+```
+
+```python server
+fv = shared.get_feature_view("customer_spend", version=1)
+```
+
+| Method of the connection | What it does |
+|---|---|
+| `create_feature_view(name, query, version=None, ...)` | Makes a view and keeps it. A version that exists is refused. |
+| `get_feature_view(name, version=None)` | The view, or `None` when there is none. Without a version it is version 1, with a `VersionWarning`. The tables of the view are compared with those on the server, as in [Saving and loading a view](#saving-and-loading-a-view). |
+| `get_or_create_feature_view(name, query, version, ...)` | The view of that name and version, or else a new one. |
+| `get_feature_views(name)` | Every version. |
+
+`fv.update()` writes a changed `fv.description`, and `fv.delete()` deletes the view with its training dataset versions and their files.
+The registry also keeps the training dataset versions of its views and [transformation functions](#keeping-functions).
+
+**Reading a view from a registry executes the code of its transformation functions.** Only those who may run code in the programs that read from the directory should be able to write to it.
+
+Without a registry a view exists in the program that made it, and [Saving and loading a view](#saving-and-loading-a-view) takes it to another.
+
 ### Serving keys
 
-An online read takes an entry: a dict that gives each required serving key a value.
+An online read takes `serving_keys`, an entry: a dict that gives each required serving key a value. `fv.primary_keys` is the set of their names.
 
 - The outermost table and each table joined directly to it give their primary key columns, without the event time of an aggregated or collected table.
 - A key of a joined table that is joined on a primary key column of the outermost table takes its value from that column, and the entry does not name it.
@@ -508,9 +545,11 @@ fv.get_feature_vectors([{"customer_id": 7}, {"customer_id": 8}], return_type="pa
 fv.get_feature_vector({"customer_id": 9}, allow_missing=True, timeout=0.05)
 ```
 
-`fv.get_feature_vector(entry, *, return_type="list", allow_missing=False, timeout=None, request_parameters=None, transform=True, transformation_context=None)` reads the vector of one entry: the values of `fv.transformed_features`, in order.
-`fv.get_feature_vectors(entries, ...)` reads one vector per entry, in the order of the entries.
+`fv.get_feature_vector(serving_keys, passed_features=None, *, return_type="list", allow_missing=False, transform=True, on_demand_features=True, request_parameters=None, transformation_context=None, timeout=None)` reads the vector of one entry: the values of `fv.transformed_features`, in order.
+`fv.get_feature_vectors(serving_keys, ...)` takes a list of entries and reads one vector per entry, in their order.
+Both have an async form, `get_feature_vector_async` and `get_feature_vectors_async`, which runs the read in a thread.
 
+- **`passed_features`** gives values of features by name, one dict or one per entry. They replace what is read, and a table whose features are all passed is not read and needs no key.
 - **`return_type`**: `"list"` for the values, `"numpy"` for an array (of numbers only when NumPy holds every value exactly, otherwise of objects), `"pandas"` or `"polars"` for a DataFrame with a row per entry.
 - **A collected feature** is a list of dicts, one per row, newest first unless the collect is ascending. Of an entity without rows it is an empty list. A collect ordered by a string column is served only when the column has a `_bin` collation, since RonSQL otherwise orders the rows by the collation and the client and the offline engines by code point.
 - **An aggregate** over no rows is 0 for a count and `None` for the other functions. Its window is counted back from the time of the read, from one instant for all entries of a call, and has no upper bound. RonSQL computes the aggregates of a DECIMAL column as doubles, so a served sum, minimum, maximum or average is exact to about 15 significant digits; the offline statement gives the exact decimal.
@@ -520,7 +559,7 @@ fv.get_feature_vector({"customer_id": 9}, allow_missing=True, timeout=0.05)
 - **`timeout`**, in seconds, bounds the requests of the read as a whole: each gets the time that is left, and `hops.UnavailableError` is raised when the read runs out of it. Transformation functions and the conversion to the return type run after the last answer and are not bounded. Without it each request has the connection's timeout.
 - **The filter** of a query applies to the rows an aggregate or a collect folds. A table that is read by primary key gives the row of its key whether or not the filter holds for it.
 
-`fv.get_inference_helper(entry, return_type="pandas")` and `fv.get_inference_helpers(entries, return_type="pandas")` read the inference helper columns, as a DataFrame or with `return_type="dict"` as dicts. A helper whose row does not exist is `None`.
+`fv.get_inference_helper(serving_keys, return_type="pandas")` and `fv.get_inference_helpers(serving_keys, return_type="pandas")` read the inference helper columns, as a DataFrame or with `return_type="dict"` as dicts. A helper whose row does not exist is `None`.
 
 ### What a read costs
 
@@ -539,7 +578,7 @@ A table that gives the vector only key columns is not read.
 
 ### Scanning the rows of an entity
 
-`fv.scan_vectors(entry, limit=None, return_type="pandas", *, timeout=None)` reads the most recent rows of one entity, as a DataFrame or with `return_type="list"` as dicts.
+`fv.scan_vectors(serving_keys, limit=None, return_type="pandas", *, timeout=None)` reads the most recent rows of one entity, as a DataFrame or with `return_type="list"` as dicts.
 It reads a view of one of two shapes:
 
 - A view with one collected table: the rows that the collected feature holds, with the key columns, in the same order. `limit` keeps the most recent of them.
@@ -547,18 +586,19 @@ It reads a view of one of two shapes:
 
 ```python server
 recent = hops.FeatureView(
-    "recent", 1, transactions.select(["amount", "category"]).collect(50), connection=conn
+    "recent", transactions.select(["amount", "category"]).collect(50), connection=conn
 )
 recent.scan_vectors({"customer_id": 7}, limit=5, return_type="list")
 ```
 
-The entry gives the entity key. Transformation functions are not applied.
+`serving_keys` gives the entity key. Transformation functions are not applied.
 
 ## Offline
 
 ### The offline tables
 
 lakeSync copies RonDB tables into Apache Iceberg tables. `hops.offline(...)` gives the object that a feature view reads them through, with an in-process DuckDB.
+It is given to each read as `offline=`, or once to `hops.connect(..., offline=...)` for every view of the connection.
 
 ```python
 lake = hops.offline(
@@ -643,10 +683,10 @@ lake = TableOffline(
 
 ### Batch data
 
-`fv.get_batch_data(start_time=None, end_time=None, *, offline, return_type="pandas", transformed=True, transformation_context=None)` reads the feature vectors of the view for every row of its outermost table: the columns an online read gives, without labels and helper columns.
+`fv.get_batch_data(start_time=None, end_time=None, *, offline=None, primary_key=False, event_time=False, inference_helper_columns=False, dataframe_type="default", transformed=True, transformation_context=None, extra_filter=None)` reads the feature vectors of the view for every row of its outermost table: the columns an online read gives, without labels and helper columns.
 
 ```python
-batch = fv.get_batch_data(offline=lake, return_type="arrow").sort_by("customer_id")
+batch = fv.get_batch_data(offline=lake, dataframe_type="arrow").sort_by("customer_id")
 for row in batch.to_pylist():
     newest_amounts = [str(spent["amount"]) for spent in row.pop("last_transactions_collect")]
     print(row, newest_amounts)
@@ -658,9 +698,15 @@ for row in batch.to_pylist():
 ```
 
 The transaction of 45 days ago is outside the window of 30 days.
-`return_type` is `"pandas"`, `"polars"` or `"arrow"` in every offline read.
 
-`start_time` and `end_time` bound the event time of the rows of the outermost table: from `start_time` on, before `end_time`. Each is a `datetime` (without a zone: UTC), a `date`, text of either, or milliseconds since the epoch.
+Every offline read has these arguments:
+
+- **`dataframe_type`** is `"default"` or `"pandas"` for a pandas DataFrame, `"polars"`, `"numpy"`, `"python"` for a list of rows, or `"arrow"` for a pyarrow Table.
+- **`primary_key`** and **`event_time`** add the key columns and the event times of the tables, after the features. One that the query does not select is named `<database>_<table>_<column>`.
+- **`inference_helper_columns`** of batch data and **`training_helper_columns`** of training data add those columns, as they were read.
+- **`extra_filter`** is a condition on features of the query, `fv.get_feature("tier") > 1`, that the rows have to meet beside the filter of the query.
+
+`start_time` and `end_time` bound the event time of the rows of the outermost table: from `start_time` on, before `end_time`. Each is a `datetime` (without a zone: UTC), a `date`, text such as `20260131` or `2026-01-31 12:00:00`, or a number since the epoch: seconds when it has at most ten digits, else milliseconds.
 
 ### Training data
 
@@ -673,9 +719,9 @@ training_query = (
     .join(spend(), on=["customer_id"], prefix="d30_")
     .join(customers_then.select(["country", "tier"]), on=["customer_id"])
 )
-fraud = conn.create_feature_view("fraud", 1, training_query, labels=["is_fraud"])
+fraud = conn.create_feature_view("fraud", training_query, version=1, labels=["is_fraud"])
 
-features, labels = fraud.training_data(offline=lake, return_type="arrow")
+features, labels = fraud.training_data(offline=lake, dataframe_type="arrow")
 rows = zip(features.to_pylist(), labels.to_pylist())
 for feature_row, label_row in sorted(rows, key=lambda pair: pair[0]["d30_count"]):
     print(feature_row, label_row)
@@ -692,9 +738,9 @@ print([key.required_serving_key for key in fraud.serving_keys if key.required])
 
 Each chargeback sees the transactions up to its own time: the one of customer 2 from 8 days ago has none before it, and the two of customer 1 see two and three.
 
-- `fv.training_data(start_time=None, end_time=None, *, offline, ...)` returns features and labels of the same rows as two tables. The labels are `None` for a view without labels.
-- `fv.train_test_split(test_size, *, offline, seed=None, start_time=None, end_time=None, ...)` returns `X_train, X_test, y_train, y_test`.
-- `fv.train_validation_test_split(validation_size, test_size, *, offline, seed=None, ...)` returns `X_train, X_val, X_test, y_train, y_val, y_test`.
+- `fv.training_data(start_time=None, end_time=None, ...)` returns features and labels of the same rows as two tables. The labels are `None` for a view without labels.
+- `fv.train_test_split(test_size=None, train_start="", train_end="", test_start="", test_end="", ..., seed=None)` returns `X_train, X_test, y_train, y_test`.
+- `fv.train_validation_test_split(validation_size=None, test_size=None, train_start="", ..., seed=None)` returns `X_train, X_val, X_test, y_train, y_val, y_test`.
 
 ```python
 X_train, X_test, y_train, y_test = fraud.train_test_split(0.25, offline=lake, seed=7)
@@ -705,8 +751,51 @@ print(len(X_train), len(X_test))
 3 1
 ```
 
-The splits are random. A size is the share of the rows in that part, between 0 and 1, rounded to whole rows.
+With sizes a split is random. A size is the share of the rows in that part, between 0 and 1, rounded to whole rows.
 The rows are read into memory and split there; with a `seed` the same rows give the same parts.
+With times the parts are ranges of the event time of the outermost table, each from its start on and before its end. A bound that is left out is that of the part beside it:
+
+```python
+X_train, X_test, y_train, y_test = fraud.train_test_split(
+    test_start=now - timedelta(days=5), offline=lake
+)
+print(len(X_train), len(X_test))
+```
+
+```text output
+1 3
+```
+
+### Training dataset versions
+
+Each read of training data makes a version of the training dataset of the view, and a `hops.errors.VersionWarning` tells its number.
+A version records how the data was read, not the rows: the bounds, sizes and seed, the filter, the Iceberg snapshot of every table, the instant that windows are counted back from, and the statistics of its training part.
+
+```python
+for dataset in fraud.get_training_datasets():
+    print(dataset.version, [split.name for split in dataset.splits], dataset.seed)
+```
+
+```text output
+1 [] None
+2 ['train', 'test'] 7
+3 ['train', 'test'] None
+```
+
+| Method | What it does |
+|---|---|
+| `get_training_data(version)`, `get_train_test_split(version)`, `get_train_validation_test_split(version)` | Read the rows of a version again: the same snapshots, split and statistics. The method has to fit the split of the version. |
+| `create_training_data(...)`, `create_train_test_split(...)`, `create_train_validation_test_split(...)` | Read as the methods above and write the transformed rows to files. They return `(version, None)`: Hopsworks has a job in the second place, and here the files are there when the call returns. The getters read them from the files. |
+| `recreate_training_dataset(version)` | Writes the files of a version again. |
+| `get_training_datasets()`, `get_training_dataset_schema(version)`, `get_training_dataset_statistics(version, before_transformation=False)` | What is known of the versions. |
+| `purge_training_data(version)`, `purge_all_training_data()` | Delete the files and keep the version. |
+| `delete_training_dataset(version)`, `delete_all_training_datasets()` | Delete the version with its files. |
+| `init_serving(version)`, `init_batch_scoring(version)` | Choose the version whose [statistics](#statistics) the transformation functions use. |
+
+- Files are written to `location`, a directory or a URI that `pyarrow.fs.FileSystem.from_uri` takes, or else to the registry of the connection, as `data_format="parquet"`, `"csv"` or `"tsv"`. They hold the primary keys, the event times and the helper columns too, and a getter leaves them out unless it is asked for them.
+- A version in memory is read from the tables again. When the catalog no longer has one of its snapshots, the getter raises `hops.errors.SnapshotError`. Tables given to `hops.TableOffline` have no snapshots and are read as they are.
+- The `transformation_context` of a read is not recorded. A getter needs the same one for the same values.
+- The versions are kept in the registry of the connection, or on the view when it has none, and in the file that `save` writes.
 
 ### Which rows a row sees
 
@@ -723,12 +812,11 @@ The start time of a read does not cut the history: a row after `start_time` stil
 
 ### Running on Spark
 
-`fv.get_batch_query(dialect="duckdb", start_time=None, end_time=None, offline=None)` returns the statement that reads the feature vectors of the view, for DuckDB or with `dialect="spark"` for Spark SQL.
+`fv.get_batch_query(start_time=None, end_time=None, *, dialect="duckdb", offline=None)` returns the statement that reads the feature vectors of the view, for DuckDB or with `dialect="spark"` for Spark SQL.
 
 ```python
 view = hops.FeatureView(
     "customer_at_chargeback",
-    1,
     chargebacks.select(["customer_id", "ts"]).join(
         customers_then.select(["country", "tier"]), on=["customer_id"]
     ),
@@ -760,8 +848,8 @@ The Spark statements are compared in the tests with the statements Hopsworks gen
 ### Snapshots
 
 Each offline read is pinned: the newest snapshot of every table is looked up when the read starts, and the statement reads each table at that snapshot, also where it reads a table more than once.
-`lake.snapshots` gives the snapshot ids of the last read by `(database, table)`, and `fv.training_snapshots` those of the view's last training read.
-A saved view keeps them, so a loaded view names the data its model was trained on. No read takes a snapshot id: an earlier snapshot cannot be read again through the library.
+`lake.snapshots` gives the snapshot ids of the last read by `(database, table)`.
+A [training dataset version](#training-dataset-versions) records those of its read, `dataset.snapshots`, and its getter reads them again. A saved view keeps the versions, so a loaded view names the data its model was trained on.
 
 ## Transformation functions
 
@@ -810,7 +898,7 @@ def scaled_tier(tier, statistics=TransformationStatistics("tier")):
 
 
 print(amount_vs_usual.execute(Decimal("119.50"), Decimal("59.75"), 3))
-print(scaled_tier.execute(2, statistics={"tier": {"mean": 1.5, "std_dev": 0.5}}))
+print(scaled_tier.executor(statistics={"tier": {"mean": 1.5, "std_dev": 0.5}}).execute(2))
 ```
 
 ```text output
@@ -822,7 +910,7 @@ print(scaled_tier.execute(2, statistics={"tier": {"mean": 1.5, "std_dev": 0.5}})
 - In an online batch a python function is called once for each vector, an arrow function once with all vectors, and a pandas function once for each vector with Series of one value.
 - Inputs are cast to the declared type of their feature and outputs to the declared return type, in every mode. A result that does not fit raises `hops.errors.TransformationError`.
 - A timestamp is given and returned in UTC without a zone.
-- `udf.execute(*arguments, statistics=None, context=None)` calls the function as it was written, for testing it.
+- `udf.execute(*arguments)` calls the function as it was written, for testing it. `udf.executor(statistics=None, context=None, online=False).execute(*arguments)` gives it statistics and a context.
 
 ### On a view
 
@@ -834,8 +922,8 @@ scored_query = (
 )
 scored = conn.create_feature_view(
     "fraud",
-    2,
     scored_query,
+    version=2,
     labels=["is_fraud"],
     training_helper_columns=["amount"],
     on_demand_functions=[amount_vs_usual],
@@ -850,19 +938,19 @@ print(scored.request_parameters)
 ```
 
 ```text output
-['d30_count', 'tier', 'amount_vs_usual', 'scaled_tier_tier_', 'market_country_', 'd30_log_spend']
-('amount',)
+['d30_count', 'tier', 'amount_vs_usual', 'd30_log_spend', 'market_country_', 'scaled_tier_tier_']
+['amount']
 ```
 
 - **Binding.** A function takes the features its parameters name. `log_spend("d30_amount_sum")` binds a copy to other features, one per parameter in order.
 - **Output names.** `alias(...)` names the outputs. Without it a model-dependent function `f` of the features `a` and `b` gives `f_a_b_`, an on-demand function `f` gives `f`, and several outputs get the suffixes `0`, `1` and so on. A function with one output that has the name of one of its inputs replaces that input.
-- **Order.** A function that reads an output of another runs after it. `drop` takes effect after every function has run.
+- **Order.** The model-dependent functions run in the order of the names of their first outputs, and one that reads an output of another after it. `drop` takes effect after every function has run.
 - **Request parameters.** An input of an on-demand function that is no feature of a vector comes with the request online: `fv.request_parameters` lists them. Offline it has to be a column of the data, so the view has it as a feature, typically as a training helper column. Here `amount` is the disputed amount: a column of `chargebacks` for training, and a value of the request online.
 - **Labels.** A model-dependent function that reads a label runs only on training data, and its outputs are labels there. An on-demand function cannot read a label.
 
 ```python
 X_train, X_test, y_train, y_test = scored.train_test_split(
-    0.25, offline=lake, seed=7, return_type="arrow"
+    0.25, offline=lake, seed=7, dataframe_type="arrow"
 )
 print(X_train.column_names == [feature.name for feature in scored.transformed_features])
 print(list(scored.statistics), scored.statistics["tier"]["count"])
@@ -885,23 +973,73 @@ scored.get_feature_vector({"customer_id": 7}, request_parameters={"amount": 250}
 ```
 
 An input is taken from the request parameters, then from the vector, then from the entry. A parameter with the name of a feature replaces the value that was read.
-`transform=False` online and `transformed=False` offline leave out the model-dependent functions; on-demand features are always computed.
+`transform=False` online and `transformed=False` offline leave out the model-dependent functions. The on-demand features are left out online with `on_demand_features=False` beside `transform=False`.
 `transformation_context` is passed to the functions that have a `context` parameter.
+
+The functions can be applied apart from a read:
+
+| Method | What it does |
+|---|---|
+| `fv.compute_on_demand_features(feature_vector, request_parameters=None)` | Adds the on-demand features to vectors read with `transform=False, on_demand_features=False`. |
+| `fv.transform(feature_vector)` | Applies the model-dependent functions to vectors read with `transform=False`. |
+| `fv.execute_odts(data)`, `fv.execute_mdts(data)` | Apply the functions of one kind to a dict, a list of dicts or a DataFrame with their inputs, for testing them. |
+| `fv["market"]`, `fv.model_dependent_transformations`, `fv.on_demand_transformations` | The functions themselves. |
+| `fv.visualize_transformations(kind="all", mode="auto", orient="LR")` | Prints the order they run in, or shows it as a flowchart in a notebook. |
+
+### Built-in functions
+
+`hops.builtin_transformations` has the functions of Hopsworks: `min_max_scaler`, `standard_scaler`, `robust_scaler`, `log_transform`, `label_encoder`, `one_hot_encoder`, `equal_width_binner`, `equal_frequency_binner`, `quantile_binner`, `quantile_transformer`, `rank_normalizer`, `winsorize`, `top_k_categorical_binner`, `impute_mean`, `impute_median`, `impute_constant`, `impute_mode` and `impute_category`. They need pandas.
+Each is bound to a feature and drops it for its output:
+
+```python
+from hops.builtin_transformations import label_encoder, standard_scaler
+
+encoded = conn.create_feature_view(
+    "fraud",
+    training_query,
+    version=3,
+    labels=["is_fraud"],
+    transformation_functions=[standard_scaler("tier"), label_encoder("country")],
+)
+X_train, X_test, y_train, y_test = encoded.train_test_split(0.25, offline=lake, seed=7)
+print(list(X_train.columns))
+```
+
+```text output
+['d30_amount_sum', 'd30_count', 'label_encoder_country_', 'standard_scaler_tier_']
+```
+
+`one_hot_encoder` has one output for each category of the training data, so the features of a view that uses it are known once there is a training dataset version.
+
+### Keeping functions
+
+A connection with a registry keeps functions by name and version:
+
+```python
+shared.create_transformation_function(market).save()
+print(shared.get_transformation_function("market", version=1).udf.name)
+```
+
+```text output
+market
+```
+
+`get_transformation_function(name, version=None)` returns the function, or a list when the name has several versions and none is given; `get_transformation_functions()` returns all of them. The built-in functions are version 1 of their names. A function got this way is used as one made with `@hops.udf`: `shared.get_transformation_function("market", 1)("country")` binds it.
 
 ### Statistics
 
 A function that declares `statistics=TransformationStatistics("tier")` reads the statistics of the feature its parameter `tier` is bound to, as `statistics.tier.mean`.
 
-- `train_test_split` and `train_validation_test_split` fit them on the training part, and `training_data` on the rows it reads, before any function is applied and only when the view has none yet.
-- `fv.fit_statistics(data)` computes them from rows given: a pyarrow Table, a DataFrame or a list of dicts with the features as a read with `transformed=False` returns them.
-- `fv.statistics` holds them, and can be set from a dict such as `{"tier": {"mean": 1.5, "std_dev": 0.5}}`.
+- Each read of training data computes them from its training part, or from all its rows without a split, before any function is applied, and keeps them with the [version](#training-dataset-versions) it makes.
+- `fv.init_serving(training_dataset_version)` chooses the version whose statistics feature vectors and batch data are transformed with, and `fv.init_batch_scoring(training_dataset_version)` chooses for batch data alone. The version is the one the model was trained on. Without a choice it is version 1, with a `VersionWarning`.
+- `fv.statistics` holds those a feature vector is transformed with. It can be set from a dict such as `{"tier": {"mean": 1.5, "std_dev": 0.5}}`, and `fv.fit_statistics(data)` sets it from rows: a pyarrow Table, a DataFrame or a list of dicts with the features as a read with `transformed=False` returns them. Statistics set in one of these ways are used by every read, of training data too, until a version is chosen.
 
-Computed are `count`, `num_null_values`, `num_non_null_values` and `completeness` for every type; `min`, `max`, `sum`, `mean` and `std_dev` (of a sample) for numbers; and `exact_num_distinct_values` and `unique_values`, up to 1,000 of them, for integers, strings and booleans.
-A function whose statistics are not fitted raises `TransformationError` when it runs.
+Computed are `count`, `num_null_values`, `num_non_null_values` and `completeness` for every type; `min`, `max`, `sum`, `mean`, `std_dev` (of a sample) and `percentiles`, the 99 from the first to the 99th, for numbers; and `exact_num_distinct_values`, and up to 1,000 distinct values `unique_values` and `histogram`, for integers, strings and booleans.
+A function without statistics to read raises `TransformationError` when it runs.
 
 ## Saving and loading a view
 
-`fv.save(path)` writes the view as JSON: its tables with their schemas and event times, the query, the roles, the transformation functions as source code, the fitted statistics, and the snapshots of the last training read.
+`fv.save(path)` writes the view as JSON: its tables with their schemas and event times, the query, the roles, the transformation functions as source code, the training dataset versions with their statistics, and the version chosen with `init_serving`.
 A file at `path` is replaced as a whole.
 
 ```python
@@ -927,15 +1065,14 @@ import json
 with open("fraud_v2.json") as file:
     loaded = hops.FeatureView.from_dict(json.load(file))
 assert loaded.statistics == scored.statistics
-assert loaded.training_snapshots == scored.training_snapshots
-features, labels = loaded.training_data(offline=lake)
+X_train, X_test, y_train, y_test = loaded.get_train_test_split(1, offline=lake)
 ```
 
 A saved function is its definition and the imports it uses. A function that uses other names of its module, or variables of an enclosing function, cannot be saved: `save` raises `TransformationError` before anything is written.
 
 ## Differences from Hopsworks
 
-The query model, the feature view and the generated SQL are ported from the Hopsworks Python client and backend, and the names are the same where the concept is: `select`, `join`, `filter`, `collect`, `aggregate`, `create_feature_view`, `get_feature_vector`, `get_batch_data`, `training_data`, `train_test_split`, `@udf`.
+The query model, the feature view and the generated SQL are ported from the Hopsworks Python client and backend, and the names are the same where the concept is. The methods of a feature view and of the feature store that makes views have the names, the arguments, their order and their defaults; `tests/test_conformance.py` compares them.
 For the same query over the same tables the library gives the same names, types and statements, except where [DEVIATIONS.md](https://github.com/logicalclocks/hops/blob/main/DEVIATIONS.md) says otherwise. That file lists every difference with the rule on the Hopsworks side.
 
 | Hopsworks | hops |
@@ -946,12 +1083,12 @@ For the same query over the same tables the library gives the same names, types 
 | Online-enabled feature groups | Every table is online |
 | `fg.insert(df)` through Kafka and a materialization job | `table.insert`, `upsert`, `update`, `delete` straight to RonDB; lakeSync makes the offline copy |
 | Offline feature groups in Hudi or Delta | Iceberg tables in mirror or append mode |
-| Feature views kept by the backend | An object in the program, taken elsewhere with `save` and `load_feature_view` |
+| Feature views, training dataset versions and transformation functions kept by the backend | In a directory, the `registry` of the connection, or in a file with `save` and `load_feature_view` |
 | Online reads through the feature store REST API | Primary key reads and RonSQL statements on plain tables |
-| Offline reads by Spark or ArrowFlight, training datasets as files | DuckDB in the process, splits in memory; a statement for Spark |
+| Offline reads by Spark or ArrowFlight, training datasets as files | DuckDB in the process, training datasets in memory or as files; a statement for Spark |
 | On-demand functions on feature groups | On the feature view |
-| Statistics computed by the platform | Fitted from the training rows and kept on the view |
-| Built-in transformation functions, `as_of`, feature logging, tags, expectations | Not available |
+| Statistics of training data computed by a job | Computed by the read that makes the version |
+| Feature logging, tags, keywords, alerts, monitoring, models and deployments, `find_neighbors`, spines, lookbacks, `as_of`, expectations | Not available. The names and arguments of the feature view raise `NotSupportedError`. |
 
 ## Development
 
@@ -1032,7 +1169,9 @@ python/hops/        connection.py, table.py, schema.py, errors.py       connecti
                     resolve.py, validate.py                             a query checked against schemas
                     feature_view.py, serving.py                         views and their online reads
                     offline.py                                          the offline tables
+                    training_dataset.py, registry.py                    training dataset versions, kept views
                     udf.py, transformation.py                           transformation functions
+                    builtin_transformations.py                          those that come with the library
 python/hops/sql/    The generators: RonSQL (ronsql.py), DuckDB and Spark SQL (select.py, pit.py,
                     pushdown.py, history.py), literals and identifiers (literals.py, dialect.py)
 tests/              Unit tests; fixtures/backend holds the expected statements of Hopsworks

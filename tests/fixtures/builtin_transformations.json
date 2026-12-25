@@ -1,0 +1,1247 @@
+[
+ {
+  "function": "min_max_scaler",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.06976744186046512,
+    0.12790697674418605,
+    null,
+    2.395348837209302,
+    -1.0930232558139534,
+    0.19767441860465115,
+    0.0
+   ]
+  ]
+ },
+ {
+  "function": "min_max_scaler",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    -3.0,
+    -0.5,
+    null,
+    97.0,
+    -53.0,
+    2.5,
+    -6.0
+   ]
+  ]
+ },
+ {
+  "function": "standard_scaler",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    -0.6199904403814221,
+    -0.4228203356664822,
+    null,
+    7.266813748216173,
+    -4.56339253468022,
+    -0.18621621000855432,
+    -0.85659456603935
+   ]
+  ]
+ },
+ {
+  "function": "standard_scaler",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    -3.0,
+    -0.5,
+    null,
+    97.0,
+    -53.0,
+    2.5,
+    -6.0
+   ]
+  ]
+ },
+ {
+  "function": "robust_scaler",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    -0.8421052631578947,
+    -0.3157894736842105,
+    null,
+    20.210526315789473,
+    -11.368421052631579,
+    0.3157894736842105,
+    -1.4736842105263157
+   ]
+  ]
+ },
+ {
+  "function": "robust_scaler",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    -3.0,
+    -0.5,
+    null,
+    97.0,
+    -53.0,
+    2.5,
+    -6.0
+   ]
+  ]
+ },
+ {
+  "function": "log_transform",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    null,
+    0.9162907318741551,
+    null,
+    4.605170185988092,
+    null,
+    1.7047480922384253,
+    null
+   ]
+  ]
+ },
+ {
+  "function": "log_transform",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    null,
+    0.9162907318741551,
+    null,
+    4.605170185988092,
+    null,
+    1.7047480922384253,
+    null
+   ]
+  ]
+ },
+ {
+  "function": "equal_width_binner",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0,
+    1,
+    null,
+    9,
+    0,
+    1,
+    0
+   ]
+  ]
+ },
+ {
+  "function": "equal_width_binner",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0,
+    0,
+    null,
+    0,
+    0,
+    0,
+    0
+   ]
+  ]
+ },
+ {
+  "function": "equal_frequency_binner",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0,
+    0,
+    null,
+    3,
+    0,
+    2,
+    0
+   ]
+  ]
+ },
+ {
+  "function": "equal_frequency_binner",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0,
+    0,
+    null,
+    1,
+    0,
+    1,
+    0
+   ]
+  ]
+ },
+ {
+  "function": "quantile_binner",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0,
+    0,
+    null,
+    3,
+    0,
+    2,
+    0
+   ]
+  ]
+ },
+ {
+  "function": "quantile_binner",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0,
+    0,
+    null,
+    1,
+    0,
+    1,
+    0
+   ]
+  ]
+ },
+ {
+  "function": "quantile_transformer",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.08545918367346939,
+    0.24489795918367346,
+    null,
+    1.0,
+    0.0,
+    0.6271585557299842,
+    0.0
+   ]
+  ]
+ },
+ {
+  "function": "quantile_transformer",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    0.0,
+    null,
+    0.1530612244897959,
+    0.0,
+    0.1530612244897959,
+    0.0
+   ]
+  ]
+ },
+ {
+  "function": "rank_normalizer",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.09090909090909091,
+    0.37373737373737376,
+    null,
+    1.0,
+    0.0,
+    0.6262626262626263,
+    0.0
+   ]
+  ]
+ },
+ {
+  "function": "rank_normalizer",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    0.0,
+    null,
+    1.0,
+    0.0,
+    1.0,
+    0.0
+   ]
+  ]
+ },
+ {
+  "function": "winsorize",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    2.5,
+    null,
+    37.68,
+    -2.36,
+    5.5,
+    -2.36
+   ]
+  ]
+ },
+ {
+  "function": "winsorize",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    2.5,
+    null,
+    100.0,
+    -50.0,
+    5.5,
+    -3.0
+   ]
+  ]
+ },
+ {
+  "function": "impute_mean",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    2.5,
+    7.861111111111111,
+    100.0,
+    -50.0,
+    5.5,
+    -3.0
+   ]
+  ]
+ },
+ {
+  "function": "impute_mean",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    2.5,
+    3.0,
+    100.0,
+    -50.0,
+    5.5,
+    -3.0
+   ]
+  ]
+ },
+ {
+  "function": "impute_median",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    2.5,
+    4.0,
+    100.0,
+    -50.0,
+    5.5,
+    -3.0
+   ]
+  ]
+ },
+ {
+  "function": "impute_median",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    2.5,
+    3.0,
+    100.0,
+    -50.0,
+    5.5,
+    -3.0
+   ]
+  ]
+ },
+ {
+  "function": "impute_constant",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    2.5,
+    0.0,
+    100.0,
+    -50.0,
+    5.5,
+    -3.0
+   ]
+  ]
+ },
+ {
+  "function": "impute_constant",
+  "train": [
+   3.0,
+   3.0,
+   null,
+   3.0
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": null,
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    2.5,
+    0.0,
+    100.0,
+    -50.0,
+    5.5,
+    -3.0
+   ]
+  ]
+ },
+ {
+  "function": "equal_width_binner",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": {
+   "n_bins": 4
+  },
+  "type": "double",
+  "expected": [
+   [
+    0,
+    0,
+    null,
+    3,
+    0,
+    0,
+    0
+   ]
+  ]
+ },
+ {
+  "function": "winsorize",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": {
+   "p_low": 10,
+   "p_high": 90
+  },
+  "type": "double",
+  "expected": [
+   [
+    0.52,
+    2.5,
+    null,
+    19.120000000000008,
+    0.52,
+    5.5,
+    0.52
+   ]
+  ]
+ },
+ {
+  "function": "impute_constant",
+  "train": [
+   1.0,
+   2.5,
+   2.5,
+   4.0,
+   7.25,
+   11.0,
+   -3.0,
+   null,
+   40.0,
+   5.5
+  ],
+  "data": [
+   0.0,
+   2.5,
+   null,
+   100.0,
+   -50.0,
+   5.5,
+   -3.0
+  ],
+  "context": {
+   "value": -1
+  },
+  "type": "double",
+  "expected": [
+   [
+    0.0,
+    2.5,
+    -1.0,
+    100.0,
+    -50.0,
+    5.5,
+    -3.0
+   ]
+  ]
+ },
+ {
+  "function": "label_encoder",
+  "train": [
+   "se",
+   "no",
+   "se",
+   null,
+   "dk",
+   "fi",
+   "se",
+   "no"
+  ],
+  "data": [
+   "se",
+   null,
+   "xx",
+   "dk",
+   "no"
+  ],
+  "context": null,
+  "type": "string",
+  "expected": [
+   [
+    3,
+    null,
+    -1,
+    0,
+    2
+   ]
+  ]
+ },
+ {
+  "function": "one_hot_encoder",
+  "train": [
+   "se",
+   "no",
+   "se",
+   null,
+   "dk",
+   "fi",
+   "se",
+   "no"
+  ],
+  "data": [
+   "se",
+   null,
+   "xx",
+   "dk",
+   "no"
+  ],
+  "context": null,
+  "type": "string",
+  "expected": [
+   [
+    false,
+    false,
+    false,
+    true,
+    false
+   ],
+   [
+    false,
+    false,
+    false,
+    false,
+    false
+   ],
+   [
+    false,
+    false,
+    false,
+    false,
+    true
+   ],
+   [
+    true,
+    false,
+    false,
+    false,
+    false
+   ]
+  ]
+ },
+ {
+  "function": "top_k_categorical_binner",
+  "train": [
+   "se",
+   "no",
+   "se",
+   null,
+   "dk",
+   "fi",
+   "se",
+   "no"
+  ],
+  "data": [
+   "se",
+   null,
+   "xx",
+   "dk",
+   "no"
+  ],
+  "context": null,
+  "type": "string",
+  "expected": [
+   [
+    "se",
+    null,
+    "Other",
+    "dk",
+    "no"
+   ]
+  ]
+ },
+ {
+  "function": "impute_mode",
+  "train": [
+   "se",
+   "no",
+   "se",
+   null,
+   "dk",
+   "fi",
+   "se",
+   "no"
+  ],
+  "data": [
+   "se",
+   null,
+   "xx",
+   "dk",
+   "no"
+  ],
+  "context": null,
+  "type": "string",
+  "expected": [
+   [
+    "se",
+    "se",
+    "xx",
+    "dk",
+    "no"
+   ]
+  ]
+ },
+ {
+  "function": "impute_category",
+  "train": [
+   "se",
+   "no",
+   "se",
+   null,
+   "dk",
+   "fi",
+   "se",
+   "no"
+  ],
+  "data": [
+   "se",
+   null,
+   "xx",
+   "dk",
+   "no"
+  ],
+  "context": null,
+  "type": "string",
+  "expected": [
+   [
+    "se",
+    "__MISSING__",
+    "xx",
+    "dk",
+    "no"
+   ]
+  ]
+ },
+ {
+  "function": "top_k_categorical_binner",
+  "train": [
+   "se",
+   "no",
+   "se",
+   null,
+   "dk",
+   "fi",
+   "se",
+   "no"
+  ],
+  "data": [
+   "se",
+   null,
+   "xx",
+   "dk",
+   "no"
+  ],
+  "context": {
+   "top_n": 1,
+   "other_label": "Rare"
+  },
+  "type": "string",
+  "expected": [
+   [
+    "se",
+    null,
+    "Rare",
+    "Rare",
+    "Rare"
+   ]
+  ]
+ },
+ {
+  "function": "impute_category",
+  "train": [
+   "se",
+   "no",
+   "se",
+   null,
+   "dk",
+   "fi",
+   "se",
+   "no"
+  ],
+  "data": [
+   "se",
+   null,
+   "xx",
+   "dk",
+   "no"
+  ],
+  "context": {
+   "value": "Unknown"
+  },
+  "type": "string",
+  "expected": [
+   [
+    "se",
+    "Unknown",
+    "xx",
+    "dk",
+    "no"
+   ]
+  ]
+ }
+]

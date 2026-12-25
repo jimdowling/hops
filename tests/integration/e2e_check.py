@@ -233,10 +233,10 @@ MODEL = [
     "c_updated",
     "c_tier",
     "amount_per_tier",
-    "p_score_scaled",
+    "c_country_code",
     "p_age_hours",
     "p_stale",
-    "c_country_code",
+    "p_score_scaled",
 ]
 
 
@@ -421,7 +421,7 @@ def spend_view(db, t):
         .join(newest, on=["user_id"], prefix="last_")
         .filter(own(customers))
     )
-    return db.create_feature_view("customer_spend", 1, query)
+    return db.create_feature_view("customer_spend", query, 1)
 
 
 def fraud_query(t):
@@ -436,7 +436,7 @@ def fraud_query(t):
 
 
 def fraud_view(db, t):
-    return db.create_feature_view("fraud", 1, fraud_query(t), labels=["is_fraud"])
+    return db.create_feature_view("fraud", fraud_query(t), 1, labels=["is_fraud"])
 
 
 def history_view(db, t, windowed):
@@ -452,7 +452,7 @@ def history_view(db, t, windowed):
     )
     if windowed:
         query.join(tx.select([]).aggregate(spent, WINDOW), on=["user_id"], prefix="d30_")
-    return db.create_feature_view("fraud_history", 1, query, labels=["is_fraud"])
+    return db.create_feature_view("fraud_history", query, 1, labels=["is_fraud"])
 
 
 OF_X = TransformationStatistics("x")
@@ -492,8 +492,8 @@ def model_view(db, t):
     payment = t.tx.table.select(["amount"])
     return db.create_feature_view(
         "fraud_model",
-        1,
         fraud_query(t).join(payment, on=["user_id"], prefix="tx_"),
+        1,
         labels=["is_fraud"],
         training_helper_columns=["tx_amount"],
         on_demand_functions=[amount_per_tier],
@@ -635,9 +635,14 @@ def summary(values):
     if all(isinstance(value, float) for value in held):
         found["min"], found["max"], found["sum"] = min(held), max(held), math.fsum(held)
         found["mean"], found["std_dev"] = statistics.fmean(held), statistics.stdev(held)
+        found["percentiles"] = statistics.quantiles(held, n=100, method="inclusive")
     else:
         found["exact_num_distinct_values"] = len(set(held))
         found["unique_values"] = sorted(set(held))
+        found["histogram"] = [
+            {"value": value, "count": held.count(value), "ratio": held.count(value) / len(values)}
+            for value in sorted(set(held), key=lambda value: (-held.count(value), value))
+        ]
     return found
 
 
@@ -754,7 +759,7 @@ def wait(lake, t):
 def batch(fv, loaded, lake, t):
     """The offline read of the spend view gives every customer the vector the online read
     gives."""
-    table = fv.get_batch_data(offline=lake, return_type="arrow")
+    table = fv.get_batch_data(offline=lake, dataframe_type="arrow")
     assert table.column_names == VECTOR, table.column_names
     rows = {row["user_id"]: row for row in table.to_pylist()}
     users = sorted(user for (user,) in t.customers.rows)
@@ -785,7 +790,7 @@ def training(db, fv, lake, t):
 
     wanted = training_rows(t)
     assert len(wanted) % 4 == 0
-    features, labels = fv.training_data(offline=lake, return_type="arrow")
+    features, labels = fv.training_data(offline=lake, dataframe_type="arrow")
     assert features.column_names == TRAINING and labels.column_names == ["is_fraud"]
     read = by_label(features, labels)
     assert sorted(read) == sorted(wanted), sorted(read)
@@ -798,7 +803,7 @@ def training(db, fv, lake, t):
     frame, target = fv.training_data(offline=lake)
     assert list(frame.columns) == TRAINING and len(frame) == len(target) == len(wanted)
     loaded = reloaded(db, fv)
-    assert by_label(*loaded.training_data(offline=lake, return_type="arrow")) == read
+    assert by_label(*loaded.training_data(offline=lake, dataframe_type="arrow")) == read
 
     # Online the view is read by the keys of its rows: the label's, and the profile's time.
     served = fv.get_feature_vector({"user_id": U4, "ts": MOMENT, "p_updated": MOMENT})
@@ -807,17 +812,17 @@ def training(db, fv, lake, t):
 
     # From the start on, before the end: each bound is the time of a label.
     start, end = ago(days=2), ago(hours=2)
-    bounded = by_label(*fv.training_data(start, end, offline=lake, return_type="arrow"))
+    bounded = by_label(*fv.training_data(start, end, offline=lake, dataframe_type="arrow"))
     within = training_rows(t, start, end)
     assert (U2, start) in within and (U1, end) not in within and len(within) < len(wanted)
     assert bounded == within, sorted(bounded)
 
-    parts = fv.train_test_split(0.25, offline=lake, seed=1, return_type="arrow")
+    parts = fv.train_test_split(0.25, offline=lake, seed=1, dataframe_type="arrow")
     x_train, x_test, y_train, y_test = parts
     train, test = by_label(x_train, y_train), by_label(x_test, y_test)
     assert len(test) == len(wanted) // 4 and len(train) == len(wanted) - len(test)
     assert not set(train) & set(test) and {**train, **test} == wanted
-    again = fv.train_test_split(0.25, offline=lake, seed=1, return_type="arrow")
+    again = fv.train_test_split(0.25, offline=lake, seed=1, dataframe_type="arrow")
     assert [part.to_pylist() for part in again] == [part.to_pylist() for part in parts]
 
 
@@ -839,13 +844,13 @@ def history(db, lake, t):
         assert (first["ever_amount_sum"], second["ever_amount_sum"]) == (125, 117), first
         if windowed:
             assert (first["d30_amount_sum"], second["d30_amount_sum"]) == (122, 116), first
-        read = by_label(*fv.training_data(offline=lake, return_type="arrow"))
+        read = by_label(*fv.training_data(offline=lake, dataframe_type="arrow"))
         assert sorted(read) == sorted(wanted), sorted(read)
         for key, row in wanted.items():
             same(read[key], row, f"label of user {key[0] - FIRST} at {key[1]}, {form}")
 
         # The rows before the start still count for the labels after it.
-        bounded = by_label(*fv.training_data(start, end, offline=lake, return_type="arrow"))
+        bounded = by_label(*fv.training_data(start, end, offline=lake, dataframe_type="arrow"))
         within = history_rows(t, windowed, start, end)
         assert sorted(bounded) == sorted(within), sorted(bounded)
         for key, row in within.items():
@@ -856,19 +861,17 @@ def transformed(db, lake, t):
     """Training data of the model view: the statistics are those of the training part of a
     split, and both parts and batch data are transformed with them."""
     fv = model_view(db, t)
-    assert fv.request_parameters == ("tx_amount",), fv.request_parameters
+    assert fv.request_parameters == ["tx_amount"], fv.request_parameters
     assert [feature.name for feature in fv.transformed_features] == MODEL
 
     plain = model_rows(t)
-    features, labels = fv.training_data(offline=lake, return_type="arrow", transformed=False)
+    features, labels = fv.training_data(offline=lake, dataframe_type="arrow", transformed=False)
     assert features.column_names == PLAIN and labels.column_names == ["is_fraud"]
     read = by_label(features, labels)
     assert sorted(read) == sorted(plain), sorted(read)
     for key, row in plain.items():
         same(read[key], row, f"untransformed label of user {key[0] - FIRST} at {key[1]}")
-    assert fv.statistics == {}, fv.statistics
-
-    parts = fv.train_test_split(0.25, offline=lake, seed=1, return_type="arrow")
+    parts = fv.train_test_split(0.25, offline=lake, seed=1, dataframe_type="arrow")
     x_train, x_test, y_train, y_test = parts
     assert x_train.column_names == x_test.column_names == MODEL, x_train.column_names
     assert y_train.column_names == y_test.column_names == ["is_fraud"]
@@ -876,6 +879,8 @@ def transformed(db, lake, t):
     assert len(test) == len(plain) // 4 and not set(train) & set(test)
     assert sorted({**train, **test}) == sorted(plain)
 
+    split = fv.get_last_accessed_training_dataset()
+    fv.init_serving(split)
     fitted = fv.statistics
     assert sorted(fitted) == ["c_country", "p_score"], sorted(fitted)
     for name, held in fitted.items():
@@ -885,6 +890,10 @@ def transformed(db, lake, t):
             got = held[statistic]
             # A sum of floats depends on the order they are added in.
             near = isinstance(value, float) and math.isclose(got, value, rel_tol=1e-12)
+            if statistic == "percentiles":
+                near = len(got) == len(value) and all(
+                    math.isclose(one, other, rel_tol=1e-9) for one, other in zip(got, value)
+                )
             assert near or (got == value and type(got) is type(value)), (
                 f"the {statistic} of {name} in the training part is {got!r}, not {value!r}"
             )
@@ -895,13 +904,32 @@ def transformed(db, lake, t):
         for key, row in rows.items():
             wanted = modelled(plain[key], fitted)
             same(row, wanted, f"{part} label of user {key[0] - FIRST} at {key[1]}")
-    again = fv.train_test_split(0.25, offline=lake, seed=1, return_type="arrow")
+    again = fv.train_test_split(0.25, offline=lake, seed=1, dataframe_type="arrow")
     assert [part.to_pylist() for part in again] == [part.to_pylist() for part in parts]
     assert fv.statistics == fitted
+    versions = fv.get_training_datasets()
+    assert versions[-1].version == split + 1 and versions[-1].statistics == fitted
+
+    # The version read again, from its snapshots, and from files.
+    again = fv.get_train_test_split(split, offline=lake, dataframe_type="arrow")
+    assert [part.to_pylist() for part in again] == [part.to_pylist() for part in parts]
+    with tempfile.TemporaryDirectory() as directory:
+        written, _ = fv.create_train_test_split(0.25, location=directory, offline=lake, seed=1)
+        filed = fv.get_train_test_split(written, dataframe_type="arrow")
+        assert [part.to_pylist() for part in filed] == [part.to_pylist() for part in parts]
+        fv.delete_training_dataset(written)
+        assert os.listdir(directory) == []
+    # Parts at a time.
+    middle = ago(days=1)
+    early, late, *_ = fv.train_test_split(
+        test_start=middle, offline=lake, dataframe_type="arrow", event_time=True
+    )
+    assert early.num_rows + late.num_rows == len(plain) and early.num_rows and late.num_rows
+    assert max(early["ts"].to_pylist()) < middle <= min(late["ts"].to_pylist())
 
     # Batch data is read without the labels and transformed like the rows of a split.
     trained = {**train, **test}
-    batch = fv.get_batch_data(offline=lake, return_type="arrow")
+    batch = fv.get_batch_data(offline=lake, dataframe_type="arrow")
     assert batch.column_names == MODEL, batch.column_names
     for row in batch.to_pylist():
         key = (row["user_id"], row["ts"])
@@ -940,15 +968,28 @@ def served(db, fv, plain, trained, lake, t):
     assert list(frame.columns) == MODEL and frame["p_stale"].tolist() == [
         vector[MODEL.index("p_stale")] for vector in vectors
     ], frame
+    # The stages apart give what the read gives, and a passed value replaces the row's.
+    raw = fv.get_feature_vectors(entries, transform=False, on_demand_features=False)
+    assert fv.compute_on_demand_features(raw, payments) == untransformed
+    assert fv.transform(untransformed) == vectors
+    passed = fv.get_feature_vector(
+        entries[0], {"p_tier": 77, "c_tier": 1}, request_parameters={"tx_amount": 8}
+    )
+    assert passed[MODEL.index("p_tier")] == 77 and passed[MODEL.index("amount_per_tier")] == 4.0
     # The transactions are not read for a vector.
     raised(TransformationError, lambda: fv.get_feature_vector(entries[0]))
 
     loaded = reloaded(db, fv)
     assert loaded.statistics == fv.statistics
-    assert loaded.transformation_functions[0].udf.function is not scaled.function
+    names = [function.name for function in loaded.transformation_functions]
+    copied = loaded.transformation_functions[names.index("scaled")].udf
+    assert copied.function is not scaled.function
     assert loaded.get_feature_vectors(entries, request_parameters=payments) == vectors
-    # Read whole, the rows are still transformed with the statistics of the training part.
-    read = by_label(*loaded.training_data(offline=lake, return_type="arrow"))
+    # The loaded view reads the version it is served with again.
+    parts = loaded.get_train_test_split(
+        fv.get_training_datasets()[1].version, offline=lake, dataframe_type="arrow"
+    )
+    read = {**by_label(parts[0], parts[2]), **by_label(parts[1], parts[3])}
     assert read == trained, sorted(read)
 
 
@@ -961,19 +1002,19 @@ def pushed(db, lake, t):
         query = tx.select(["user_id", "ts", "amount", "category"]).filter(own(tx) & costly)
         if limit is not None:
             query.limit(limit)
-        return db.create_feature_view("food", 1, query)
+        return db.create_feature_view("food", query, 1)
 
     wanted = [
         row for row in t.tx.rows.values() if row["category"] == "food" and row["amount"] >= 20
     ]
     assert len(wanted) > 5 and t.tx.rows[(U1, CORRECTED)] in wanted
-    read = food().get_batch_data(offline=lake, return_type="arrow").to_pylist()
+    read = food().get_batch_data(offline=lake, dataframe_type="arrow").to_pylist()
     assert not (why := t.tx.differs(read, wanted)), why
 
     some = food(limit=5)
     statement = some.get_batch_query(offline=lake)
     assert "WHERE" in statement and statement.endswith("LIMIT 5"), statement
-    read = some.get_batch_data(offline=lake, return_type="arrow").to_pylist()
+    read = some.get_batch_data(offline=lake, dataframe_type="arrow").to_pylist()
     assert len(read) == len(set(map(t.tx.key, read))) == 5, read
     assert all(row in wanted for row in read), read
 
@@ -987,7 +1028,7 @@ def filtered(db, lake, t):
         .aggregate({"*": ["count"], "amount": ["sum"], "ts": ["max"]})
     )
     query = customers.select(["user_id"]).join(recent, on=["user_id"]).filter(own(customers))
-    fv = db.create_feature_view("recent_spend", 1, query)
+    fv = db.create_feature_view("recent_spend", query, 1)
 
     def wanted(user_id):
         rows = [
@@ -1006,7 +1047,7 @@ def filtered(db, lake, t):
     assert wanted(U1)["ts_max"] == CORRECTED and wanted(U1)["count"] == 1
     users = sorted(user for (user,) in t.customers.rows)
     served = fv.get_feature_vectors([{"user_id": user} for user in users])
-    table = fv.get_batch_data(offline=lake, return_type="arrow")
+    table = fv.get_batch_data(offline=lake, dataframe_type="arrow")
     rows = {row["user_id"]: row for row in table.to_pylist()}
     assert sorted(rows) == users, sorted(rows)
     for user, read in zip(users, served):
@@ -1030,13 +1071,13 @@ def timing(db, spend, fraud, lake, t):
     print(f", {many / len(entries):.2f} ms a vector")
     reads = {
         f"batch data of {len(t.customers.rows)} customers": lambda: spend.get_batch_data(
-            offline=lake, return_type="arrow"
+            offline=lake, dataframe_type="arrow"
         ),
         f"training data of {len(t.labels.rows)} labels": lambda: fraud.training_data(
-            offline=lake, return_type="arrow"
+            offline=lake, dataframe_type="arrow"
         ),
         "the same with history per label": lambda: history_view(db, t, True).training_data(
-            offline=lake, return_type="arrow"
+            offline=lake, dataframe_type="arrow"
         ),
     }
     for what, call in reads.items():

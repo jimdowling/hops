@@ -400,6 +400,7 @@ class ServingPlan:
         *,
         allow_missing: bool = False,
         timeout: float | None = None,
+        passed: Sequence[Mapping[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Reads one feature vector per entry, as a dict of the plan's features.
 
@@ -418,6 +419,11 @@ class ServingPlan:
         of an entity without rows is a count of 0 and None otherwise, and a
         collect an empty list; neither is missing.
 
+        `passed` has for each entry the values of features that the caller
+        gives. They replace what is read, and a feature that is passed is
+        never missing. A table whose features are all passed for an entry is
+        not read for it and needs no key.
+
         `timeout`, in seconds, bounds the requests of the call: each gets the
         time that is left, and `UnavailableError` is raised when none is or a
         request is not answered in it. A call that sends nothing does not run
@@ -426,7 +432,10 @@ class ServingPlan:
         """
         deadline = _Deadline(timeout)
         now = datetime.now(timezone.utc)
-        given = [_given(entry, self._names) for entry in entries]
+        given = [
+            _given(entry, self._names) if entry or not (passed and passed[at]) else {}
+            for at, entry in enumerate(entries)
+        ]
         plural = len(given) > 1
 
         keys: list[list[Key | None]] = []
@@ -434,6 +443,15 @@ class ServingPlan:
         for index, read in enumerate(self.reads):
             keys.append([])
             for at, values in enumerate(given):
+                # Other reads can take keys from the row of one that has `follow`.
+                if (
+                    passed
+                    and read.features
+                    and not getattr(read, "follow", ())
+                    and all(name in passed[at] for name in read.features)
+                ):
+                    keys[index].append(None)
+                    continue
                 key = _key(read.keys, values, None)
                 if key is None:
                     absent = [s for s in read.keys if s.entry not in values]
@@ -481,7 +499,9 @@ class ServingPlan:
             for at, key in enumerate(keys[index]):
                 vector = None if key is None else read.vector(key, results.get(key))
                 for name in read.features:
-                    if vector is not None and name in vector:
+                    if passed and name in passed[at]:
+                        vectors[at][name] = passed[at][name]
+                    elif vector is not None and name in vector:
                         vectors[at][name] = vector[name]
                     else:
                         missing[at].append(name)

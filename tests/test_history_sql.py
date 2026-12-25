@@ -1584,7 +1584,7 @@ class TestFeatureView:
             )
             .join(profiles.select(["tier"]), on=["user_id"])
         )
-        view = hops.FeatureView("fraud", 1, query, labels=["is_fraud"])
+        view = hops.FeatureView("fraud", query, 1, labels=["is_fraud"])
         offline = TableOffline(
             {
                 ("shop", "payments"): append_table(
@@ -1612,7 +1612,7 @@ class TestFeatureView:
                 ),
             }
         )
-        features, labels_read = view.training_data(offline=offline, return_type="arrow")
+        features, labels_read = view.training_data(offline=offline, dataframe_type="arrow")
 
         expected = {}
         for case in CASE_ROWS:
@@ -1635,10 +1635,10 @@ class TestFeatureView:
             for row, label in zip(features.to_pylist(), labels_read.column("is_fraud").to_pylist())
         }
         assert read == expected
-        assert view.get_batch_query("spark").startswith(
+        assert view.get_batch_query(dialect="spark").startswith(
             "WITH right_fg0 AS (SELECT *\nFROM (SELECT "
         )
-        assert "hopsworks_tl_spine" in view.get_batch_query("duckdb")
+        assert "hopsworks_tl_spine" in view.get_batch_query(dialect="duckdb")
 
 
 EPOCH = datetime(1970, 1, 1)

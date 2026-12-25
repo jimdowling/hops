@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Errors raised by the client."""
 
+import sys
+import warnings
+
 
 class RonDBError(Exception):
     """A request failed. `status` is the HTTP status, 0 if there was none."""
@@ -48,6 +51,30 @@ class UnknownOutcomeError(RonDBError):
 class FeatureViewError(ValueError):
     """A feature view cannot be made as asked: a role names something that is
     not a feature of its query, or the view cannot be served."""
+
+
+class SnapshotError(FeatureViewError):
+    """A training dataset version cannot be read again: a snapshot of one of
+    its tables is not there any more."""
+
+
+class VersionWarning(Warning):
+    """A version was not given and one was chosen."""
+
+
+def warn_version(message: str) -> None:
+    """Warns at the line that called into the library, which is at a different
+    depth for each way a version is chosen."""
+    level = 2
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_globals.get("__name__", "").startswith("hops."):
+        frame = frame.f_back
+        level += 1
+    warnings.warn(message, VersionWarning, stacklevel=level)
+
+
+class NotSupportedError(NotImplementedError):
+    """Something the Hopsworks feature view API has and this library does not."""
 
 
 class QueryError(ValueError):

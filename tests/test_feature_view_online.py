@@ -1,5 +1,8 @@
 # Copyright 2026 Hopsworks AB
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
+import threading
+
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -50,7 +53,7 @@ def flat_query():
 
 def flat_view(db, **roles):
     roles.setdefault("inference_helper_columns", ["balance"])
-    return hops.FeatureView("accounts", 1, flat_query(), connection=db, **roles)
+    return hops.FeatureView("accounts", flat_query(), 1, connection=db, **roles)
 
 
 def flat_vector(account_id):
@@ -71,7 +74,7 @@ def collect_view(db):
     query = accounts.select(["plan"]).join(
         tx.select(["amount"]).collect(2), on=["account_id"], prefix="last_"
     )
-    return hops.FeatureView("recent", 1, query, connection=db)
+    return hops.FeatureView("recent", query, 1, connection=db)
 
 
 class TestFeatureVector:
@@ -96,9 +99,11 @@ class TestFeatureVector:
         fv = flat_view(db)
 
         assert fv.get_feature_vector(serving_keys={"account_id": 2}) == flat_vector(2)
-        with pytest.raises(TypeError, match="two names of one argument"):
-            fv.get_feature_vector({"account_id": 2}, serving_keys={"account_id": 2})
-        with pytest.raises(TypeError, match="an entry is required"):
+        with pytest.warns(DeprecationWarning, match="`entry` is deprecated"):
+            assert fv.get_feature_vector(entry={"account_id": 2}) == flat_vector(2)
+        with pytest.raises(TypeError, match="both serving_keys and entry"):
+            fv.get_feature_vector({"account_id": 2}, entry={"account_id": 2})
+        with pytest.raises(TypeError, match="needs serving_keys"):
             fv.get_feature_vector()
 
     def test_as_numpy_pandas_and_polars(self, db):
@@ -176,7 +181,7 @@ class TestNumpy:
     def test_an_integer_beside_a_float_keeps_its_digits(self, db):
         db.insert(accounts, [{"account_id": self.BIG, "plan": "big", "balance": 0.5}])
         query = accounts.select(["account_id", "balance"])
-        fv = hops.FeatureView("big", 1, query, connection=db)
+        fv = hops.FeatureView("big", query, 1, connection=db)
 
         assert fv.get_feature_vector({"account_id": self.BIG}) == [self.BIG, 0.5]
         array = fv.get_feature_vector({"account_id": self.BIG}, return_type="numpy")
@@ -344,7 +349,7 @@ class TestPlan:
 
     def test_a_view_that_cannot_be_served_is_refused_with_the_reason(self, db):
         query = tx.select([]).filter(tx.category == "food").aggregate({"*": ["count"]})
-        fv = hops.FeatureView("food", 1, query, connection=db)
+        fv = hops.FeatureView("food", query, 1, connection=db)
 
         with pytest.raises(errors.UnservableError, match="string column category"):
             fv.init_serving()
@@ -361,35 +366,90 @@ class TestPlan:
         assert db.batches() == [[("limits", {"account_id": 1}, ("daily_limit",))]]
 
     def test_a_view_needs_a_connection(self):
-        fv = hops.FeatureView("accounts", 1, flat_query())
+        fv = hops.FeatureView("accounts", flat_query(), 1)
 
         with pytest.raises(errors.FeatureViewError, match="no connection"):
             fv.get_feature_vector({"account_id": 1})
 
     def test_the_connection_of_the_root_table_serves_a_view_without_one(self, db):
         shared = hops.Table(accounts.schema, connection=db)
-        fv = hops.FeatureView("plans", 1, shared.select(["plan"]))
+        fv = hops.FeatureView("plans", shared.select(["plan"]), 1)
 
         assert fv.get_feature_vector({"account_id": 1}) == ["gold"]
 
 
-class TestTransformationHook:
-    def test_rows_pass_through_the_hook_before_the_return_type(self, db):
-        seen = []
+class TestPassedFeatures:
+    def test_they_replace_what_is_read(self, db):
+        fv = flat_view(db)
+        vector = fv.get_feature_vector({"account_id": 1}, {"plan": "trial", "daily_limit": 7})
 
-        class Scaled(hops.FeatureView):
-            def _transform_rows(self, rows, online=True):
-                seen.append((online, [dict(row) for row in rows]))
-                return [{"plan": row["plan"], "limit_x2": row["daily_limit"] * 2} for row in rows]
+        assert vector == [1, "trial", 7, *flat_vector(1)[3:]]
 
-        fv = Scaled("accounts", 1, flat_query(), connection=db)
+    def test_a_table_whose_features_are_all_passed_is_not_read(self, db):
+        fv = flat_view(db)
+        missing = next(
+            row["account_id"] for row in ACCOUNTS if flat_vector(row["account_id"])[2] is None
+        )
+        with pytest.raises(errors.MissingFeaturesError):
+            fv.get_feature_vector({"account_id": missing})
+        db.requests.clear()
 
-        assert fv.get_feature_vector({"account_id": 1}) == ["gold", 1000]
-        frame = fv.get_feature_vectors([{"account_id": 1}, {"account_id": 2}], return_type="pandas")
+        vector = fv.get_feature_vector({"account_id": missing}, {"daily_limit": 5})
 
-        assert list(frame.columns) == ["plan", "limit_x2"] and frame["limit_x2"].tolist() == [
-            1000,
-            100,
+        assert vector[2] == 5
+        read = [name for kind, *rest in db.requests if kind == "batch" for name, *_ in rest[0]]
+        assert not any("limits" in str(name) for name in read)
+
+    def test_without_an_entry_when_everything_is_passed(self, db):
+        fv = hops.FeatureView("plans", accounts.select(["plan"]), connection=db)
+
+        assert fv.get_feature_vector(passed_features={"plan": "gold"}) == ["gold"]
+        assert fv.get_feature_vectors(passed_features=[{"plan": "a"}, {"plan": "b"}]) == [
+            ["a"],
+            ["b"],
         ]
-        online, rows = seen[0]
-        assert online is True and list(rows[0]) == [*NAMES[:2], "balance", *NAMES[2:]]
+        assert db.requests == []
+        with pytest.raises(errors.EntryError):
+            fv.get_feature_vector(passed_features={"no_feature": 1})
+
+    def test_one_dict_for_each_entry(self, db):
+        fv = flat_view(db)
+        entries = [{"account_id": 1}, {"account_id": 2}]
+
+        first, second = fv.get_feature_vectors(entries, [None, {"plan": "trial"}])
+        assert first == flat_vector(1) and second == [2, "trial", *flat_vector(2)[2:]]
+        with pytest.raises(errors.EntryError, match="1 were given for 2 entries"):
+            fv.get_feature_vectors(entries, [{"plan": "trial"}])
+
+
+class TestHopsworksArguments:
+    def test_the_async_reads(self, db):
+        fv = flat_view(db)
+        seen = []
+        fv.get_feature_vector = lambda **given: seen.append((threading.get_ident(), given)) or [1]
+        fv.get_feature_vectors = lambda **given: seen.append((threading.get_ident(), given)) or [2]
+
+        async def both():
+            return await asyncio.gather(
+                fv.get_feature_vector_async(serving_keys={"account_id": 1}),
+                fv.get_feature_vectors_async(serving_keys=[{"account_id": 1}]),
+            )
+
+        assert asyncio.run(both()) == [[1], [2]]
+        assert all(thread != threading.get_ident() for thread, _ in seen)
+
+    def test_what_chooses_a_client_of_hopsworks_has_no_effect(self, db):
+        fv = flat_view(db)
+        fv.init_serving(external=True, init_rest_client=True, default_client="rest", n_processes=4)
+
+        assert fv.get_feature_vector(
+            {"account_id": 1}, external=False, force_rest_client=True, n_processes=2
+        ) == flat_vector(1)
+        with pytest.raises(errors.NotSupportedError, match="`force_sql_client`"):
+            fv.get_feature_vector({"account_id": 1}, force_sql_client=True)
+        with pytest.raises(errors.NotSupportedError, match="`logging_data`"):
+            fv.get_feature_vectors([{"account_id": 1}], logging_data=True)
+        with pytest.raises(errors.NotSupportedError, match="`feature_logger`"):
+            fv.init_serving(feature_logger=object())
+        with pytest.raises(TypeError, match="no_such"):
+            fv.init_serving(no_such=1)
