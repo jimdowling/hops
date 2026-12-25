@@ -13,10 +13,16 @@ from datetime import datetime, timedelta, timezone
 import pyarrow as pa
 
 import hops
+from hops.resolve import aggregate_output_type
 from hops.sql.dialect import DUCKDB, SPARK
 from hops.sql.model import (
+    AGGREGATE,
+    COLLECT,
     COLUMN,
+    AggregateOutput,
+    AggregateSpec,
     AliasConvention,
+    CollectSpec,
     ColumnRef,
     JoinKey,
     ResolvedFeature,
@@ -65,6 +71,97 @@ def node(node_id, alias, of, select=(), *, parent=None, prefix=None, filter=None
         joins=tuple(joins),
         entity_key=of.primary_key,
         event_time=None if of.event_time is None else ref(node_id, of, of.event_time),
+    )
+
+
+def collect(node_id, of, n, values, name, *, ascending=False):
+    """The collect of the newest `n` rows of `of`, ordered by its event time,
+    with the columns `values` beside it."""
+    fields = tuple(ref(node_id, of, column) for column in (of.event_time, *values))
+    struct = ",".join(f"{field.name}:{field.type}" for field in fields)
+    return CollectSpec(n, fields[0], ascending, fields, name, f"array<struct<{struct}>>")
+
+
+def aggregate(node_id, of, functions, *, window=None, untyped=()):
+    """The aggregates of `functions`, a mapping of keys to function names as
+    `Query.aggregate` takes it. The columns in `untyped` have no type, as a
+    feature of the backend's tests can have: their sums and averages are not
+    cast."""
+    outputs = []
+    for key, names in functions.items():
+        columns = () if key == "*" else tuple(ref(node_id, of, part) for part in key.split(","))
+        columns = tuple(
+            ColumnRef(node_id, column.name, "") if column.name in untyped else column
+            for column in columns
+        )
+        for function in names:
+            if function == "count":
+                kind = "bigint"
+            elif not columns or not columns[0].type:
+                kind = ""
+            else:
+                kind = aggregate_output_type(function, columns[0].type)
+            name = "count" if key == "*" else key.replace(",", "_") + "_" + function
+            outputs.append(AggregateOutput(key, function, columns, name, kind))
+    return AggregateSpec(tuple(outputs), window, ref(node_id, of, of.event_time))
+
+
+def history_node(
+    node_id,
+    alias,
+    of,
+    outputs,
+    *,
+    collect=None,
+    aggregate=None,
+    entity_key=None,
+    parent=None,
+    prefix=None,
+    filter=None,
+    joins=(),
+):
+    """A node that collects or aggregates. `outputs` names what it gives the
+    result, in order: columns of `of`, the collected feature, aggregate outputs."""
+    if collect is not None:
+        folded = {collect.output_name: (COLLECT, collect.output_type)}
+        order = collect.order_by.name
+    else:
+        folded = {output.name: (AGGREGATE, output.type) for output in aggregate.outputs}
+        order = of.event_time
+    features = []
+    for name in outputs:
+        if name in folded:
+            kind, feature_type = folded[name]
+            features.append(
+                ResolvedFeature((prefix or "") + name, name, feature_type, node_id, kind)
+            )
+        else:
+            feature_type = of.schema.column(name).type.feature_type
+            features.append(
+                ResolvedFeature(
+                    (prefix or "") + name,
+                    name,
+                    feature_type,
+                    node_id,
+                    COLUMN,
+                    name in of.primary_key,
+                )
+            )
+    if entity_key is None:
+        entity_key = tuple(name for name in of.primary_key if name != order)
+    return ResolvedNode(
+        id=node_id,
+        parent_id=parent,
+        alias=alias,
+        table=of,
+        prefix=prefix,
+        outputs=tuple(features),
+        filter=filter,
+        joins=tuple(joins),
+        collect=collect,
+        aggregate=aggregate,
+        entity_key=tuple(entity_key),
+        event_time=ref(node_id, of, of.event_time),
     )
 
 

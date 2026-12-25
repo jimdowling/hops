@@ -315,6 +315,76 @@ def check_shape(query: ResolvedQuery) -> None:
             )
 
 
+def history_ttl_seconds(node: ResolvedNode) -> int | None:
+    """The time-to-live of the rows a collect or an aggregate folds, in
+    seconds. None for a node that folds none and for a table without one.
+    lakeSync does not copy the deletes of the purger by default, so the
+    offline table still holds the rows RonDB has expired, and an offline read
+    leaves them out by this bound.
+    Ported from QueryController.resolveLookbacksRec."""
+    return node.table.schema.ttl_seconds if node.is_history else None
+
+
+def aggregate_reach_micros(node: ResolvedNode) -> int | None:
+    """How far back from the row it is joined to an aggregate reaches in a
+    point-in-time query, in microseconds, the bound included: its window or
+    its time-to-live, whichever is shorter. None when it aggregates the whole
+    history, and for a node that is not an aggregate. A row exactly one
+    time-to-live old has expired, so that reach is a microsecond short of it.
+    Ported from Query.getAggregateReachMicros."""
+    if node.aggregate is None:
+        return None
+    window = node.aggregate.window_seconds
+    reach = None if window is None else window * 1_000_000
+    ttl = history_ttl_seconds(node)
+    if ttl is None:
+        return reach
+    alive = ttl * 1_000_000 - 1
+    return alive if reach is None else min(reach, alive)
+
+
+def _check_history_ttl(root: ResolvedNode, history: Sequence[ResolvedNode]) -> None:
+    """Ported from ConstructorController.historyTtlIncompatibility and
+    timelineOrdinal. The rule on the column of the time-to-live is not the
+    backend's, whose feature groups expire by event time only."""
+    for node in history:
+        name = node.table.name
+        ttl = history_ttl_seconds(node)
+        if ttl is not None:
+            if ttl <= 0:
+                raise errors.HistoryTtlEmptyError(
+                    f"table {name} has a time-to-live of {ttl} seconds, which leaves its "
+                    "history empty for every training row"
+                )
+            column = node.table.schema.ttl_column
+            event_time = None if node.event_time is None else node.event_time.name
+            if column is not None and event_time is not None and column != event_time:
+                raise errors.HistoryTtlColumnError(
+                    f"the time-to-live of table {name} is on column '{column}' and not on "
+                    f"its event time '{event_time}'; a point-in-time read cannot tell which "
+                    "of its rows had expired at a training row's time"
+                )
+            for timed in (node, root):
+                kind = "" if timed.event_time is None else base_type(timed.event_time.type)
+                if kind in ("", "timestamp") or (node.collect is not None and kind == "date"):
+                    continue
+                raise errors.HistoryTtlEventTimeTypeError(
+                    f"the time-to-live of table {name} bounds its history at the event time "
+                    f"of each training row, which event-time column "
+                    f"'{timed.event_time.name}' of type '{timed.event_time.type}' in table "
+                    f"{timed.table.name} does not support"
+                )
+        if node.is_root or aggregate_reach_micros(node) is None:
+            continue
+        kind = "" if root.event_time is None else base_type(root.event_time.type)
+        if kind not in ("", "timestamp"):
+            raise errors.WindowedAggregateEventTimeTypeError(
+                f"event-time column '{root.event_time.name}' of table {root.table.name} has "
+                f"type '{root.event_time.type}'; point-in-time windowed aggregations "
+                "support timestamp event times only"
+            )
+
+
 def _check_point_in_time(query: ResolvedQuery, history: Sequence[ResolvedNode]) -> None:
     root = query.root
     for node in history:
@@ -354,6 +424,7 @@ def _check_point_in_time(query: ResolvedQuery, history: Sequence[ResolvedNode]) 
                     "time-to-live, cannot be combined with a collect or aggregation on the "
                     "root table in a point-in-time query"
                 )
+    _check_history_ttl(root, history)
 
 
 def _subtree(node: ResolvedNode) -> list[ResolvedNode]:

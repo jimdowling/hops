@@ -12,13 +12,13 @@ together in the body (ported from PitJoinController).
 A table joined under a join of the root is compared with the root's event time
 too, in both forms.
 
-Only plain nodes are generated here. A collected or aggregated node under a
-point-in-time join is refused. Its plans plug in at `_relation`, which gives
-what the statement reads for a node (the running window, the timeline of the
-labels or the windowed timeline in place of the table), at
-`hops.sql.select.feature_expression` for how the outer select reads its
-outputs, and at `_RankForm.direct`, whose WITH query needs no rank for a
-relation that has one row per root row already.
+A collected or aggregated table takes one of the plans of
+`hops.sql.history`. In the ASOF form it is read through its running window and
+the ASOF join picks the event. In the rank form it is read per row of the root
+from the timeline of the labels when the join is on its entity key, and
+through its running window otherwise. An aggregate with a window or a
+time-to-live joined to the root is computed by the windowed timeline, which
+only the rank form has: such a query takes the rank form in every dialect.
 """
 
 from __future__ import annotations
@@ -27,19 +27,20 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from hops import errors
-from hops.sql import filters
+from hops.sql import filters, history
 from hops.sql.dialect import Dialect, bare, clauses
 from hops.sql.model import (
     INNER,
     LEFT,
     AliasConvention,
     ColumnRef,
+    FilterNode,
     ResolvedJoin,
     ResolvedNode,
     ResolvedQuery,
     columns_read,
 )
-from hops.sql.select import flattened_joins, on_condition, select_list, where_clause
+from hops.sql.select import flattened_joins, node_filter, on_condition, where_clause
 from hops.sql.source import Context
 
 # Names the Hopsworks clients and the query service know; they stay as they are.
@@ -56,25 +57,30 @@ def statement(ctx: Context) -> str:
     """The statement of `ctx.query`, which is point-in-time, in the form the
     dialect's engine reads.
 
-    Raises NotImplementedError for a query with a collected or aggregated node,
-    and `hops.errors.QueryError` for a joined table without event time and for
-    a filter of a joined table that reads another table's columns.
+    Raises `hops.errors.QueryError` for a joined table without event time and
+    for a filter of a joined table that reads another table's columns.
     """
     check(ctx.query)
-    return asof_statement(ctx) if ctx.dialect.asof_join else rank_statement(ctx)
+    return rank_statement(ctx) if takes_rank_form(ctx.query, ctx.dialect) else asof_statement(ctx)
 
 
-def extra_columns(query: ResolvedQuery) -> dict[int, tuple[str, ...]]:
-    """What the rank form reads on top of `hops.sql.source.node_columns`: the
-    primary key of the root, which names its rows across the WITH queries."""
+def takes_rank_form(query: ResolvedQuery, dialect: Dialect) -> bool:
+    """Ported from ConstructorController.makePitQueryAsof."""
+    return not dialect.asof_join or history.has_windowed_join(query)
+
+
+def extra_columns(query: ResolvedQuery, dialect: Dialect) -> dict[int, tuple[str, ...]]:
+    """What the statement reads on top of `hops.sql.source.node_columns`: in
+    the rank form the primary key of the root, which names its rows across the
+    WITH queries."""
+    if not takes_rank_form(query, dialect):
+        return {}
     return {query.root.id: query.root.table.primary_key}
 
 
 def check(query: ResolvedQuery) -> None:
     root = query.root
     for node in query.nodes:
-        if node.is_history:
-            raise _not_generated(node)
         if node.event_time is None:
             raise errors.QueryError(
                 f"table {node.table.name} declares no event time and is part of a "
@@ -92,25 +98,27 @@ def check(query: ResolvedQuery) -> None:
             )
 
 
-def _not_generated(node: ResolvedNode) -> NotImplementedError:
-    kind = "collect" if node.collect is not None else "aggregation"
-    return NotImplementedError(
-        f"the {kind} on table {node.table.name} is under a point-in-time join; these "
-        "statements are step 11 of the hops plan and are not generated yet"
-    )
-
-
-def _relation(ctx: Context, node: ResolvedNode, join: ResolvedJoin | None = None) -> str:
+def _relation(
+    ctx: Context, node: ResolvedNode, join: ResolvedJoin | None = None, per_label: bool = False
+) -> str:
     """What the statement reads for a node, under the node's alias. `join` is
     the join that brings the node in, None for the root.
 
-    The own filter of a joined table is applied before the join picks the
-    newest row: the table is wrapped in a subquery of the same alias. The
-    filter of the root is the WHERE of the statement.
-    Ported from JoinController.wrapJoinedFgWithFilter.
+    A collect or an aggregate is read through its running window, or with
+    `per_label` from the timeline of the labels; its own filter applies inside
+    either. The own filter of a plain joined table is applied before the join
+    picks the newest row: the table is wrapped in a subquery of the same
+    alias (ported from JoinController.wrapJoinedFgWithFilter). The filter of
+    the root is the WHERE of the statement.
     """
-    if node.is_history:
-        raise _not_generated(node)
+    if node.collect is not None:
+        if per_label:
+            return history.per_label_collect(ctx, node, join)
+        return history.running_collect(ctx, node)
+    if node.aggregate is not None:
+        if per_label:
+            return history.per_label_aggregate(ctx, node, join)
+        return history.running_aggregate(ctx, node)
     table = ctx.table(node)
     if join is None or node.filter is None:
         return table
@@ -118,8 +126,20 @@ def _relation(ctx: Context, node: ResolvedNode, join: ResolvedJoin | None = None
     return ctx.dialect.alias(f"({inner})", bare(node.alias))
 
 
+def _where(ctx: Context, condition: FilterNode | None, more: Sequence[str]) -> str | None:
+    """The WHERE of `condition` and `more` conditions, which stand together
+    after it as the backend groups them."""
+    if condition is None:
+        return "WHERE " + " AND ".join(more) if more else None
+    if not more:
+        return where_clause(ctx, condition)
+    first = filters.render(condition, ctx.dialect, ctx.column, 0, filters.UNDER_AND)
+    rest = more[0] if len(more) == 1 else f"({' AND '.join(more)})"
+    return f"WHERE {first} AND {rest}"
+
+
 def asof_statement(ctx: Context) -> str:
-    query = ctx.query
+    query, dialect = ctx.query, ctx.dialect
     root = query.root
     root_time = ctx.column(root.event_time)
     joins = [
@@ -127,12 +147,16 @@ def asof_statement(ctx: Context) -> str:
         + on_condition(ctx, join, f"{root_time} >= {ctx.column(join.right.event_time)}")
         for join in flattened_joins(root)
     ]
+    features = [
+        dialect.alias(history.feature_expression(ctx, feature), dialect.quote(feature.name))
+        for feature in query.features
+    ]
     return clauses(
-        f"SELECT {select_list(ctx)}",
+        f"SELECT {', '.join(features)}",
         f"FROM {_relation(ctx, root)}",
         *joins,
-        where_clause(ctx, root.filter),
-        None if query.limit is None else ctx.dialect.limit(query.limit),
+        _where(ctx, node_filter(root), history.inner_matches_alive(ctx)),
+        None if query.limit is None else dialect.limit(query.limit),
     )
 
 
@@ -153,12 +177,18 @@ class _RankForm:
         self.dialect = ctx.dialect
         self.query = ctx.query
         self.root = ctx.query.root
-        root_filter = self.root.filter
-        read = columns_read(root_filter)
         # A filter on the root alone selects the rows to join, inside the WITH
         # queries. Any other filter of the root applies to the joined result,
-        # and the WITH queries give it the columns it reads.
-        self.pushed = root_filter is not None and all(c.node_id == self.root.id for c in read)
+        # and the WITH queries give it the columns it reads. A collected or
+        # aggregated root applies the conditions on its own columns in its
+        # relation, and the others are of the second kind.
+        self.outer = node_filter(self.root)
+        read = columns_read(self.outer)
+        self.pushed = (
+            not self.root.is_history
+            and self.outer is not None
+            and all(column.node_id == self.root.id for column in read)
+        )
         self.outer_columns: tuple[ColumnRef, ...] = () if self.pushed else read
         self.queries: list[str] = []
         # Which WITH query gives the columns of each node, and under which name.
@@ -172,15 +202,21 @@ class _RankForm:
         """The columns a WITH query gives for a node: its features, then the
         columns the outer filter reads that are not among them, under the
         node's prefix."""
-        pairs = [(f.source, f.name) for f in self.query.features if f.node_id == node.id]
-        sources = {source for source, _ in pairs}
+        features = [feature for feature in self.query.features if feature.node_id == node.id]
+        columns = [
+            _Column(feature.name, history.feature_expression(self.ctx, feature), feature.name)
+            for feature in features
+        ]
+        sources = {feature.source for feature in features}
+        for feature in features:
+            self.names.setdefault((node.id, feature.source), feature.name)
         for column in self.outer_columns:
             if column.node_id == node.id and column.name not in sources:
                 sources.add(column.name)
-                pairs.append((column.name, (node.prefix or "") + column.name))
-        for source, alias in pairs:
-            self.names.setdefault((node.id, source), alias)
-        return [_Column(alias, self.quoted(node, source), alias) for source, alias in pairs]
+                alias = (node.prefix or "") + column.name
+                self.names.setdefault((node.id, column.name), alias)
+                columns.append(_Column(alias, self.quoted(node, column.name), alias))
+        return columns
 
     def helpers(self, keys: Iterable[str]) -> list[_Column]:
         """The columns the WITH queries are joined on: `keys` of the root and
@@ -208,14 +244,22 @@ class _RankForm:
         )
         return self.dialect.alias(over, bare(RANK))
 
-    def add(self, name: str, subquery: str) -> None:
-        """Ported from PitJoinController.wrapSubQueries."""
-        ranked = self.dialect.alias(f"({subquery})", bare(_SUBQUERY))
-        newest = clauses("SELECT *", f"FROM {ranked}", f"WHERE {self.dialect.quote(RANK)} = 1")
-        self.queries.append(f"{bare(name)} AS ({newest})")
+    def add(self, name: str, subquery: str, ranked: bool = True) -> None:
+        """A WITH query that keeps the newest of the ranked rows. One that has
+        a row per root row already has no rank to filter on.
+        Ported from PitJoinController.wrapSubQueries."""
+        rows = self.dialect.alias(f"({subquery})", bare(_SUBQUERY))
+        newest = f"WHERE {self.dialect.quote(RANK)} = 1" if ranked else None
+        self.queries.append(f"{bare(name)} AS ({clauses('SELECT *', f'FROM {rows}', newest)})")
 
-    def root_where(self) -> str | None:
-        return where_clause(self.ctx, self.root.filter) if self.pushed else None
+    def root_condition(self) -> str | None:
+        """The filter that selects the rows of the root in the WITH queries."""
+        if not self.pushed:
+            return None
+        return filters.render(self.outer, self.dialect, self.ctx.column)
+
+    def root_where(self, more: Sequence[str] = ()) -> str | None:
+        return _where(self.ctx, self.outer if self.pushed else None, more)
 
     def distinct_root(self, columns: Iterable[str]) -> str:
         """The root reduced to the distinct values of `columns`, so that root
@@ -237,18 +281,29 @@ class _RankForm:
         name = f"{JOIN_QUERY}{index}"
         keys = [key.left.name for key in join.on]
         time = root.event_time.name
-        right_columns = self.exposed(right)
+        self.given_by[right.id] = name
         if index == 0:
+            self.given_by[root.id] = name
             root_columns = self.exposed(root)
             other_keys = [key.left.name for other in others for key in other.on]
             helpers = self.helpers([*self.root_key(), *other_keys])
-            source = _relation(ctx, root)
-            where = self.root_where()
         else:
             root_columns = []
             helpers = self.helpers(keys)
-            source = self.distinct_root([*keys, time])
-            where = None
+        if history.is_windowed(right):
+            # Its outputs are computed per root row, with nothing to rank.
+            payload = [*(root_columns or self.exposed(root)), *helpers]
+            timeline = history.windowed_timeline(
+                ctx,
+                join,
+                [(column.expression, column.alias) for column in payload],
+                self.root_condition(),
+                None if index == 0 else [column.alias for column in helpers],
+            )
+            self.add(name, timeline, ranked=False)
+            return
+        per_label = history.reads_per_label(ctx, join)
+        right_columns = self.exposed(right)
         if self.query.convention is AliasConvention.PERSISTED:
             # A stored view lists the features of both tables in the view's order.
             order = {feature.name: at for at, feature in enumerate(self.query.features)}
@@ -260,21 +315,33 @@ class _RankForm:
             columns = [*root_columns, *helpers, *right_columns]
         if self.strict:
             _distinct_columns(columns, True)
-        partition = [*(self.quoted(root, key) for key in keys), self.quoted(root, time)]
-        newer = f"{self.quoted(root, time)} >= {ctx.column(right.event_time)}"
+        select = self.select(columns)
+        on = [f"{self.quoted(root, time)} >= {ctx.column(right.event_time)}"]
+        if per_label:
+            on.append(history.label_time_condition(ctx, join))
+        else:
+            partition = [*(self.quoted(root, key) for key in keys), self.quoted(root, time)]
+            select.append(self.rank(partition, right))
+        # An inner join drops the root rows whose match had expired.
+        matched = history.alive(ctx, right) if join.type == INNER else None
+        alive = [matched] if matched else []
+        if index == 0:
+            source = _relation(ctx, root)
+            where = self.root_where(alive)
+        else:
+            source = self.distinct_root([*keys, time])
+            where = _where(ctx, None, alive)
         self.add(
             name,
             clauses(
-                f"SELECT {', '.join([*self.select(columns), self.rank(partition, right)])}",
+                f"SELECT {', '.join(select)}",
                 f"FROM {source}",
-                f"{join.type} JOIN {_relation(ctx, right, join)} ON "
-                + on_condition(ctx, join, newer),
+                f"{join.type} JOIN {_relation(ctx, right, join, per_label)} ON "
+                + on_condition(ctx, join, *on),
                 where,
             ),
+            ranked=not per_label,
         )
-        self.given_by[right.id] = name
-        if index == 0:
-            self.given_by[root.id] = name
 
     def chain(self, join: ResolvedJoin | None, branch: int) -> tuple[str, str]:
         """The WITH queries of a join of the root with the joins under it, one
@@ -378,14 +445,16 @@ class _RankForm:
 
         features = [
             dialect.alias(
-                dialect.column(self.given_by[feature.node_id], feature.name),
+                history.joined_output(
+                    ctx, feature, dialect.column(self.given_by[feature.node_id], feature.name)
+                ),
                 dialect.quote(feature.name),
             )
             for feature in query.features
         ]
         outer = None
-        if root.filter is not None and not self.pushed:
-            outer = "WHERE " + filters.render(root.filter, dialect, self.body_column)
+        if self.outer is not None and not self.pushed:
+            outer = "WHERE " + filters.render(self.outer, dialect, self.body_column)
         body = clauses(f"SELECT {', '.join(features)}", f"FROM {bare(first)}", *body_joins, outer)
         return clauses(
             f"WITH {', '.join(self.queries)} ({body})",

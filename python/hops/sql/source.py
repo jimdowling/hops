@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from hops import errors
 from hops.sql.dialect import Dialect
@@ -109,6 +109,8 @@ def node_columns(
         if node.is_history:
             own.update(node.entity_key)
             own.update(node.folded_columns)
+            if node.table.schema.ttl_seconds is not None and node.table.schema.ttl_column:
+                own.add(node.table.schema.ttl_column)
         if query.point_in_time and node.event_time is not None:
             own.add(node.event_time.name)
     for feature in query.features:
@@ -127,13 +129,17 @@ class Context:
     """What the generators of one statement share. `columns` is what
     `node_columns` gave. `now` is the instant the window of an aggregate is
     counted back from, without time zone in UTC; a statement with such a window
-    needs it."""
+    needs it. `history_start` is the event time from which the rows of a
+    collected or aggregated root of a point-in-time query are read, as a
+    value of that column; earlier rows still count in the windows of the rows
+    that are read."""
 
     query: ResolvedQuery
     dialect: Dialect
     naming: Naming
     columns: Mapping[int, tuple[str, ...]] = field(default_factory=dict)
     now: datetime | None = None
+    history_start: Any = None
 
     @classmethod
     def of(
@@ -144,8 +150,10 @@ class Context:
         *,
         now: datetime | None = None,
         extra_columns: Mapping[int, Collection[str]] | None = None,
+        history_start: Any = None,
     ) -> Context:
-        return cls(query, dialect, naming, node_columns(query, extra_columns), now)
+        columns = node_columns(query, extra_columns)
+        return cls(query, dialect, naming, columns, now, history_start)
 
     def alias(self, node: ResolvedNode) -> str:
         return self.dialect.quote(node.alias)

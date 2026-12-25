@@ -108,7 +108,7 @@ def asof(query, dialect=SPARK):
 
 
 def rank(query, dialect=SPARK, strict=False):
-    ctx = Context.of(query, dialect, HOPSWORKS, extra_columns=pit.extra_columns(query))
+    ctx = Context.of(query, dialect, HOPSWORKS, extra_columns=pit.extra_columns(query, SPARK))
     return pit.rank_statement(ctx, strict)
 
 
@@ -1167,27 +1167,6 @@ class TestExecuted:
 
 
 class TestRefused:
-    def test_a_collect_or_an_aggregate_under_a_point_in_time_join(self):
-        history = table(
-            "shop",
-            "history",
-            {"user_id": "bigint", "ts": "datetime(6)", "amount": "int"},
-            ["user_id", "ts"],
-            event_time="ts",
-        )
-        summed = cases.select(["case_id"]).join(
-            history.select(["amount"]).aggregate({"amount": ["sum"]}), on=["user_id"]
-        )
-        collected = cases.select(["case_id"]).join(
-            history.select(["amount"]).collect(3), on=["user_id"]
-        )
-
-        for dialect in ("duckdb", "spark"):
-            with pytest.raises(NotImplementedError, match="aggregation on table history.*step 11"):
-                generate(resolve(summed), dialect, HOPSWORKS)
-            with pytest.raises(NotImplementedError, match="collect on table history.*step 11"):
-                generate(resolve(collected), dialect, HOPSWORKS)
-
     def test_a_table_without_event_time_under_a_point_in_time_join(self):
         names = table("shop", "names", {"region_id": "int", "name": "varchar(8)"}, ["region_id"])
         query = cases.select(["case_id"]).join(

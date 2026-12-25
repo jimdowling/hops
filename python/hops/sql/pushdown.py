@@ -13,14 +13,18 @@ buildAggregateCteNode and the output rules of generateSQL.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 
+from hops import errors
 from hops.sql import filters
-from hops.sql.dialect import bare, clauses
+from hops.sql.dialect import Dialect, bare, clauses
+from hops.sql.literals import base_type
 from hops.sql.model import (
     AGGREGATE,
     COLLECT,
     AggregateOutput,
+    ColumnRef,
     FilterNode,
     ResolvedFeature,
     ResolvedJoin,
@@ -31,6 +35,7 @@ from hops.sql.model import (
     history_filter_parts,
 )
 from hops.sql.source import Context
+from hops.validate import history_ttl_seconds
 
 RANK = "hopsworks_collect_rank"
 _CAST_FUNCTIONS = ("sum", "avg")
@@ -63,8 +68,8 @@ def collect_table(ctx: Context, node: ResolvedNode, join: ResolvedJoin | None) -
         f"ORDER BY {ctx.column(spec.order_by)} DESC)"
     )
     select = [*(dialect.column(node.alias, name) for name in read), dialect.alias(newest, rank)]
-    prune = _parent_prune(ctx, node, join)
-    where = _conjoin(_inside_filter(ctx, node, followed=prune is not None), prune)
+    more = [bound for bound in (_expiry_bound(ctx, node), _parent_prune(ctx, node, join)) if bound]
+    where = _conjoin(_inside_filter(ctx, node, followed=bool(more)), *more)
     ranked = clauses(f"SELECT {', '.join(select)}", f"FROM {ctx.table(node)}", _where(where))
 
     struct = dialect.struct([(field.name, quote(field.name)) for field in spec.fields])
@@ -93,16 +98,13 @@ def aggregate_table(ctx: Context, node: ResolvedNode) -> str:
     read = list(node.entity_key)
     for output in spec.outputs:
         read.extend(column.name for column in output.columns if column.name not in read)
-    where = _inside_filter(ctx, node, followed=spec.window_seconds is not None)
+    more = [_expiry_bound(ctx, node)]
     if spec.window_seconds is not None:
-        if ctx.now is None:
-            raise ValueError(
-                f"the aggregation on table {node.table.name} has a window; the statement "
-                "needs the time it is counted back from"
-            )
-        bound = ctx.now - timedelta(seconds=spec.window_seconds)
+        bound = _now(ctx, node) - timedelta(seconds=spec.window_seconds)
         literal = dialect.literal(bound, spec.event_time.type)
-        where = _conjoin(where, f"{ctx.column(spec.event_time)} >= {literal}")
+        more.append(f"{ctx.column(spec.event_time)} >= {literal}")
+    more = [bound for bound in more if bound]
+    where = _conjoin(_inside_filter(ctx, node, followed=bool(more)), *more)
     source = clauses(
         f"SELECT {', '.join(dialect.column(node.alias, name) for name in read)}",
         f"FROM {ctx.table(node)}",
@@ -111,7 +113,11 @@ def aggregate_table(ctx: Context, node: ResolvedNode) -> str:
 
     entity = ", ".join(quote(key) for key in node.entity_key)
     outputs = [
-        dialect.alias(_aggregate_call(ctx, output), quote(output.name)) for output in spec.outputs
+        dialect.alias(
+            cast_output(dialect, aggregate_call(dialect, output, _bare_column(dialect)), output),
+            quote(output.name),
+        )
+        for output in spec.outputs
     ]
     aggregated = clauses(
         f"SELECT {', '.join([entity, *outputs])}",
@@ -143,26 +149,76 @@ def outer_filter(node: ResolvedNode) -> FilterNode | None:
     return conjunction(history_filter_parts(node)[1])
 
 
-def _aggregate_call(ctx: Context, output: AggregateOutput) -> str:
-    """Ported from ConstructorController.aggregateCall, rowExtremum and
-    castAggregateOutput."""
-    dialect = ctx.dialect
-    columns = [dialect.quote(column.name) for column in output.columns]
+def aggregate_call(
+    dialect: Dialect, output: AggregateOutput, column: Callable[[ColumnRef], str]
+) -> str:
+    """One aggregate over the rows of a group or of a window frame, without
+    its cast. `column` prints an operand.
+    Ported from ConstructorController.aggregateCall."""
     if output.key == "*":
-        call = "COUNT(*)"
-    elif len(columns) > 1:
-        # Spark and DuckDB skip a NULL operand of GREATEST and LEAST; RonSQL
-        # gives NULL for the row, which is the value the feature is served with.
-        any_null = " OR ".join(f"{column} IS NULL" for column in columns)
-        row = f"{output.function.upper()}({', '.join(columns)})"
-        call = f"MAX(CASE WHEN {any_null} THEN NULL ELSE {row} END)"
-    else:
-        call = f"{output.function.upper()}({columns[0]})"
+        return "COUNT(*)"
+    columns = [column(operand) for operand in output.columns]
+    if len(columns) > 1:
+        return f"MAX({row_extremum(output.function, columns)})"
+    return f"{output.function.upper()}({columns[0]})"
+
+
+def row_extremum(function: str, columns: Sequence[str]) -> str:
+    """The greatest or least of the columns of one row, NULL when one of them
+    is: Spark and DuckDB skip a NULL operand of GREATEST and LEAST, RonSQL
+    gives NULL for the row, which is the value the feature is served with.
+    Ported from ConstructorController.rowExtremum."""
+    any_null = " OR ".join(f"{column} IS NULL" for column in columns)
+    return f"CASE WHEN {any_null} THEN NULL ELSE {function.upper()}({', '.join(columns)}) END"
+
+
+def cast_output(dialect: Dialect, call: str, output: AggregateOutput) -> str:
+    """A count, sum or average cast to the type the output is declared with,
+    so that every engine gives the same type. An output without a type, which
+    only a tree written by hand has, keeps the engine's.
+    Ported from ConstructorController.castAggregateOutput."""
     if output.function == "count":
         return dialect.cast(call, "bigint")
-    if output.function in _CAST_FUNCTIONS:
+    if output.function in _CAST_FUNCTIONS and output.type:
         return dialect.cast(call, output.type)
     return call
+
+
+def _bare_column(dialect: Dialect) -> Callable[[ColumnRef], str]:
+    return lambda column: dialect.quote(column.name)
+
+
+def _now(ctx: Context, node: ResolvedNode):
+    if ctx.now is None:
+        raise ValueError(
+            f"the collect or aggregation on table {node.table.name} is bounded by a window or a "
+            "time-to-live; the statement needs the time it is counted back from"
+        )
+    return ctx.now
+
+
+def _expiry_bound(ctx: Context, node: ResolvedNode) -> str | None:
+    """The rows of a table with a time-to-live that RonDB still holds at
+    `ctx.now`. The offline table keeps the expired ones.
+    Ported from QueryController.boundHistoriesRec, which bounds the event
+    time; a RonDB table expires by the column its time-to-live names."""
+    ttl = history_ttl_seconds(node)
+    if ttl is None:
+        return None
+    name = node.table.schema.ttl_column or (node.event_time and node.event_time.name)
+    if name is None:
+        return None
+    column = node.column(name)
+    bound = _now(ctx, node) - timedelta(seconds=ttl)
+    kind = base_type(column.type)
+    if kind == "date":
+        bound = bound.date()
+    elif kind != "timestamp":
+        raise errors.QueryError(
+            f"the time-to-live of table {node.table.name} is on column '{name}' of type "
+            f"{column.type}, which an offline read cannot bound"
+        )
+    return f"{ctx.column(column)} > {ctx.dialect.literal(bound, column.type)}"
 
 
 def _inside_filter(ctx: Context, node: ResolvedNode, followed: bool) -> str | None:
@@ -199,10 +255,9 @@ def _parent_prune(ctx: Context, node: ResolvedNode, join: ResolvedJoin | None) -
     return f"{probe} IN ({scan})"
 
 
-def _conjoin(left: str | None, right: str | None) -> str | None:
-    if left is None or right is None:
-        return left if right is None else right
-    return f"{left} AND {right}"
+def _conjoin(*conditions: str | None) -> str | None:
+    given = [condition for condition in conditions if condition]
+    return " AND ".join(given) if given else None
 
 
 def _where(condition: str | None) -> str | None:

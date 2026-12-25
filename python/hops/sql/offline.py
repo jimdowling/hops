@@ -51,28 +51,47 @@ def generate(
     `features` names the features to read, in the query's order; all when None.
 
     A point-in-time query is printed with ASOF joins for a dialect that has
-    them and in the rank form otherwise.
+    them and in the rank form otherwise, and in the rank form in every dialect
+    when an aggregate with a window or a time-to-live is joined to the root.
+    For a collected or aggregated root of such a query, `start_time` selects
+    its rows without cutting the history of the first of them.
 
     Raises `hops.errors.QueryError` for a name that is not a feature, an
     event time bound on a root without event time, a table the naming does not
     know or that is a ring buffer, and the point-in-time shapes `hops.sql.pit`
-    refuses; NotImplementedError for a collect or an aggregate under a
-    point-in-time join.
+    refuses.
     """
     dialect = dialect_of(dialect)
     if features is not None:
         query = _project(query, features)
+    history_start = None
     for condition, bound in (("GREATER_THAN_OR_EQUAL", start_time), ("LESS_THAN", end_time)):
-        if bound is not None:
-            query = _with_root_filter(query, _event_time_bound(query, condition, bound))
+        if bound is None:
+            continue
+        comparison = _event_time_bound(query, condition, bound)
+        if bound is start_time and query.root.is_history and query.point_in_time:
+            # The start selects the rows of a collected or aggregated root after
+            # their windows are computed, so that the first rows keep the events
+            # before it. Ported from QueryController.appendEventTimeFilter.
+            history_start = comparison.value
+        else:
+            query = _with_root_filter(query, comparison)
     if now is None:
         now = datetime.now(timezone.utc)
     if now.tzinfo is not None:
         now = now.astimezone(timezone.utc).replace(tzinfo=None)
     if not query.point_in_time:
         return select.statement(Context.of(query, dialect, naming, now=now))
-    extra = None if dialect.asof_join else pit.extra_columns(query)
-    return pit.statement(Context.of(query, dialect, naming, now=now, extra_columns=extra))
+    return pit.statement(
+        Context.of(
+            query,
+            dialect,
+            naming,
+            now=now,
+            extra_columns=pit.extra_columns(query, dialect),
+            history_start=history_start,
+        )
+    )
 
 
 def _project(query: ResolvedQuery, names: Collection[str]) -> ResolvedQuery:

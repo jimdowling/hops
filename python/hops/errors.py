@@ -311,6 +311,32 @@ class WindowedAggregateWithHistoryRootError(PushdownShapeError):
     aggregated root, in a point-in-time query."""
 
 
+class HistoryTtlEmptyError(PushdownShapeError):
+    """A collected or aggregated table has a time-to-live of zero seconds or
+    less, which leaves its history empty for every row it is joined to."""
+
+
+class HistoryTtlEventTimeTypeError(PushdownShapeError):
+    """The time-to-live of a collected or aggregated table is counted back from
+    the event time of each row it is joined to, and one of the two event time
+    columns has a type that cannot be counted in: an aggregate needs
+    timestamps, a collect timestamps or dates."""
+
+
+class HistoryTtlColumnError(PushdownShapeError):
+    """The time-to-live of a collected or aggregated table is on a column
+    other than its event time. A point-in-time read tells the rows RonDB had
+    expired at a row's time by their event time only."""
+
+    code = None
+
+
+class WindowedAggregateEventTimeTypeError(PushdownShapeError):
+    """An aggregate with a window or a time-to-live is joined to a root whose
+    event time is not a timestamp, so the window has no bound at the root
+    row's time."""
+
+
 class UnservableError(QueryError):
     """The query of a feature view cannot be read online as it is written. The
     classes under this one say why. Offline reads are not affected."""

@@ -31,6 +31,8 @@ from hops.sql.model import (
 _STRENGTH = {AND: (24, 25), OR: (22, 23)}
 # A condition printed as the left side of an AND gets parentheses when it is an OR.
 UNDER_AND = _STRENGTH[AND][0]
+# And a condition printed as its right side when it is an OR or an AND.
+AFTER_AND = _STRENGTH[AND][1]
 
 ColumnPrinter = Callable[[ColumnRef], str]
 
