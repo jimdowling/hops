@@ -5,14 +5,18 @@ training data."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+import pyarrow as pa
+import pyarrow.compute as pc
+
 from hops import errors, training_dataset, validate
 from hops._unsupported import refuse, reject_unknown
 from hops.filter import Filter, Logic
+from hops.registry import check_name
 from hops.sql.dialect import Dialect
 from hops.sql.model import COLUMN, ResolvedFeature
 from hops.sql.naming import HopsworksNaming
@@ -28,8 +32,6 @@ from hops.training_dataset import (
 from hops.transformation import compute_statistics
 
 if TYPE_CHECKING:
-    import pyarrow as pa
-
     from hops.connection import Connection
     from hops.offline import Offline
     from hops.resolve import FilterScope
@@ -42,10 +44,12 @@ DATAFRAME_TYPES = ("default", "pandas", "polars", "numpy", "python", "arrow")
 @dataclass(frozen=True)
 class _Extras:
     """The columns a read returns besides the features and labels: `names`, in
-    order, of which `added` are not features of the view."""
+    order, of which `added` are not features of the view. Of two columns of one
+    name the second is left out with `unnamed`, and refused without."""
 
     names: tuple[str, ...] = ()
     added: tuple[ResolvedFeature, ...] = ()
+    unnamed: bool = False
 
 
 class FeatureViewOffline:
@@ -572,8 +576,13 @@ class FeatureViewOffline:
         parts, dataset = self._read_parts(
             dataset, self._offline(offline), self._stored_extras(), transformation_context
         )
-        dataset = training_dataset.write_files(dataset, parts, replace_files=True)
-        self._keep_training_dataset(dataset)
+        written = training_dataset.write_files(dataset, parts, again=True)
+        try:
+            self._keep_training_dataset(written)
+        except BaseException:
+            training_dataset.delete_files(written)
+            raise
+        training_dataset.delete_files(dataset)
         self.update_last_accessed_training_dataset(dataset.version)
 
     # Reading a version again.
@@ -709,6 +718,7 @@ class FeatureViewOffline:
         before_transformation: bool = False,
         feature_names: Sequence[str] | None = None,
         *,
+        transformation_context: Mapping[str, Any] | None = None,
         offline: Offline | None = None,
     ) -> Statistics:
         """The statistics of a version, of its training part when it has
@@ -718,7 +728,8 @@ class FeatureViewOffline:
         functions were fitted with, of the features that a function reads
         statistics of. Otherwise they are those of the features and labels
         after transformation, computed by this call from the data of the
-        version."""
+        version. For a version in memory `transformation_context` has to be
+        that of its first read."""
         dataset = self._training_dataset(training_dataset_version)
         if before_transformation:
             values = {name: dict(each) for name, each in dataset.statistics.items()}
@@ -731,8 +742,9 @@ class FeatureViewOffline:
                 False,
                 False,
                 "arrow",
-                None,
+                transformation_context,
                 offline,
+                transformed=True,
             )[0]
             self._last_accessed_training_dataset = accessed
             values = {
@@ -766,9 +778,10 @@ class FeatureViewOffline:
             self.purge_training_data(version)
 
     def delete_training_dataset(self, training_dataset_version: int) -> None:
-        """Deletes a version with its files."""
+        """Deletes a version with its files. Its number is not given to another
+        version."""
         self.purge_training_data(training_dataset_version)
-        self._forget_training_dataset(training_dataset_version)
+        self._delete_training_dataset(training_dataset_version)
 
     def delete_all_training_datasets(self) -> None:
         """`delete_training_dataset` for every version."""
@@ -853,6 +866,7 @@ class FeatureViewOffline:
         return _Extras(
             tuple(names),
             tuple(each for name, each in names.items() if name not in features),
+            unnamed,
         )
 
     def _keys(self, unnamed: bool = False) -> list[ResolvedFeature]:
@@ -943,10 +957,20 @@ class FeatureViewOffline:
             result = given.drop_columns([name for name in given.column_names if name in helpers])
         else:
             result = functions.apply_table(given, context=context, transform=transformed)
+        self._check_added(extras, result.column_names)
         for name in extras.names:
             if name not in result.column_names:
                 result = result.append_column(table.schema.field(name), table.column(name))
         return result
+
+    @staticmethod
+    def _check_added(extras: _Extras, names: Collection[str]) -> None:
+        taken = sorted({feature.name for feature in extras.added} & {*names})
+        if taken and not extras.unnamed:
+            raise errors.FeatureViewError(
+                f"{taken} are asked for as keys or event times and are also outputs of "
+                "transformation functions: give the outputs other names with alias()"
+            )
 
     def _raw_parts(
         self, dataset: TrainingDataset, offline: Offline, extras: _Extras
@@ -983,7 +1007,7 @@ class FeatureViewOffline:
                 parts[0],
                 [split.percentage for split in dataset.splits[1:]],
                 dataset.seed,
-                {*self._vector_names(), *self.labels},
+                names,
             )
         return parts, dataset
 
@@ -1029,7 +1053,7 @@ class FeatureViewOffline:
             )
             for part in raw
         ]
-        dataset = replace(dataset, statistics=functions.statistics)
+        dataset = replace(dataset, statistics=functions.statistics, transformed=transformed)
         # Before a version is taken: a filter value may have no JSON form.
         dataset.to_dict()
         self._made(replace(dataset, version=self._claim_training_dataset()))
@@ -1037,11 +1061,12 @@ class FeatureViewOffline:
 
     def _made(self, dataset: TrainingDataset) -> None:
         try:
+            # First, since a program can have made an error of it.
+            errors.warn_version(f"Incremented version to `{dataset.version}`.")
             self._keep_training_dataset(dataset)
         except BaseException:
             self._forget_training_dataset(dataset.version)
             raise
-        errors.warn_version(f"Incremented version to `{dataset.version}`.")
         self.update_last_accessed_training_dataset(dataset.version)
 
     def _features_and_labels(
@@ -1095,6 +1120,7 @@ class FeatureViewOffline:
         offline: Offline | None,
     ) -> tuple[int, None]:
         data_format = training_dataset.check_data_format(data_format or "parquet")
+        check_name(self.name)
         location = location or self._default_location()
         parts, dataset = self._read_parts(
             dataset, self._offline(offline), self._stored_extras(), context
@@ -1136,16 +1162,21 @@ class FeatureViewOffline:
         dataframe_type: str | None,
         context: Mapping[str, Any] | None,
         offline: Offline | None,
+        transformed: bool | None = None,
     ) -> list[tuple[Any, Any]]:
         dataframe_type = _check_dataframe_type(dataframe_type)
         dataset = self._training_dataset(version)
+        transformed = dataset.transformed if transformed is None else transformed
         dataset.check_getter(splits)
         extras = self._extras(
             primary_key, event_time, self.training_helper_columns if training_helper_columns else ()
         )
         if dataset.location is not None:
             result = []
-            for table in training_dataset.read_files(dataset).values():
+            self._check_added(extras, [*dataset.columns["features"], *dataset.columns["labels"]])
+            tables = training_dataset.read_files(dataset)
+            for name in [split.name for split in dataset.splits] or [TRAIN]:
+                table = tables[name]
                 features = [*dataset.columns["features"]]
                 labels = [*dataset.columns["labels"]]
                 features += [each for each in extras.names if each not in (*features, *labels)]
@@ -1161,7 +1192,7 @@ class FeatureViewOffline:
             names = self._read_names(labels=True, transformed=True)
             result = [
                 self._features_and_labels(
-                    self._transformed(part, names, functions, extras, True, context),
+                    self._transformed(part, names, functions, extras, transformed, context),
                     functions,
                     dataframe_type,
                 )
@@ -1191,9 +1222,30 @@ def _convert(table: pa.Table, dataframe_type: str) -> Any:
         import polars
 
         return polars.from_arrow(table)
-    frame = table.to_pandas()
-    if dataframe_type == "numpy":
-        return frame.values
     if dataframe_type == "python":
-        return frame.values.tolist()
-    return frame
+        return _cells(table)
+    frame = table.to_pandas()
+    if dataframe_type != "numpy":
+        return frame
+    array = frame.values
+    if array.dtype.kind == "f" and _beyond_double(table):
+        array = frame.astype(object).values
+        for at, column in enumerate(table.columns):
+            if pa.types.is_integer(column.type):
+                array[:, at] = column.to_pylist()
+    return array
+
+
+def _cells(table: pa.Table) -> list[list[Any]]:
+    columns = [column.to_pylist() for column in table.columns]
+    return [[column[at] for column in columns] for at in range(table.num_rows)]
+
+
+def _beyond_double(table: pa.Table) -> bool:
+    """Whether an integer of `table` may not be itself as a double."""
+    for column in table.columns:
+        if pa.types.is_integer(column.type):
+            bounds = pc.min_max(column).as_py()
+            if any(abs(each) > 2**53 for each in bounds.values() if each is not None):
+                return True
+    return False

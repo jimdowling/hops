@@ -71,13 +71,15 @@ Hopsworks serves a view through the REST server's feature store calls, which rea
 - **Services of Hopsworks.** Tags, keywords, alerts, monitoring, scheduled statistics, feature logging, models, deployments and provenance raise `NotSupportedError`, as do spines and lookbacks.
 - **`create_training_data` and the like** write the files before they return, and give None where Hopsworks gives a job. They write one Parquet, CSV or TSV file for each split. `coalesce`, `write_options` and `read_options` have no effect, and `storage_connector` and `data_source` are refused: `location` is a directory or a URI of pyarrow.
 - **A version in memory is read again at its snapshots,** those of the first read of every table. When one has expired the getter raises `SnapshotError`.
+- **The number of a deleted version** is not given to another one, so that a version always means the same statistics.
 - **A random split without a seed** is given one, which the version records, so that it can be read again.
 - **Sizes with a start or an end time only** split the rows between the two times at random. Hopsworks makes two time ranges that overlap.
 - **`transformation_context` is not recorded** with a version. A getter for a version in memory needs the same one for the same values.
 - **Batch data without a version chosen** uses the statistics of version 1, with a warning, as `init_serving()` does. Hopsworks raises.
-- **Statistics set by hand** with `view.statistics` or `fit_statistics` are used by every read, of training data too, until `init_serving` or `init_batch_scoring` chooses a version.
+- **Statistics set by hand** with `view.statistics` or `fit_statistics` are used by every read, of training data too, until `init_serving` chooses a version. `init_batch_scoring` chooses for batch data alone.
 - **`get_training_dataset_statistics`** computes the statistics after transformation when it is called. Those before transformation are of the features whose statistics a function reads.
 - **Names of keys and event times** that the query does not select are `<database>_<table>_<column>`, where Hopsworks has `<feature store>_<group>_<version>_<column>`.
+- **`dataframe_type="python"`** gives None for a missing value, and `"numpy"` an array of objects when a bigint beyond 2^53 stands beside a float. Hopsworks gives NaN and a rounded number.
 - **`dataframe_type="arrow"`** gives pyarrow Tables. There is no Spark.
 
 ## Offline

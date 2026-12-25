@@ -9,6 +9,7 @@ import importlib
 import json
 import os
 import time
+import uuid
 import warnings
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -402,14 +403,15 @@ class Connection:
         view = made(1 if version is None else version)
         if self.registry is not None:
             view._document()
+            identity = uuid.uuid4().hex
             taken = self.registry.claim_view(name, version)
             try:
                 view = view if taken == view.version else made(taken)
-                self.registry.write_view(name, taken, view._document())
+                self.registry.write_view(name, taken, {**view._document(), "id": identity})
             except BaseException:
                 self.registry.release_view(name, taken)
                 raise
-            view._registry = self.registry
+            view._registry, view._registry_id = self.registry, identity
         if version is None:
             warn_version(
                 f"No version provided for creating feature view `{name}`, incremented version to "
@@ -478,7 +480,7 @@ class Connection:
         view = self._loaded_view(
             document, f"the registry, {registry.view_directory(name, version)}"
         )
-        view._registry = registry
+        view._registry, view._registry_id = registry, document.get("id")
         return view
 
     def get_feature_views(self, name: str) -> list[FeatureView]:
@@ -515,12 +517,16 @@ class Connection:
             raise TransformationError(
                 f"{transformation_function!r} is not a function made with hops.udf"
             )
-        if version is None and transformation_function.name in _builtin_functions():
-            # Version 1 of that name comes with the library.
-            taken = (
-                self.registry.read_functions(transformation_function.name) if self.registry else ()
-            )
-            version = max(taken, default=1) + 1
+        if version is not None:
+            if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+                raise TransformationError(
+                    f"the version of a transformation function is a positive integer, not {version!r}"
+                )
+            if version == 1 and transformation_function.name in _builtin_functions():
+                raise TransformationError(
+                    f"version 1 of {transformation_function.name} comes with hops: give the "
+                    "function another version or another name"
+                )
         return TransformationFunction(
             transformation_function, version=version, registry=self.registry
         )

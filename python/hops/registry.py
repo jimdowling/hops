@@ -59,17 +59,21 @@ def _read(path: str) -> dict[str, Any] | None:
         return None
 
 
+def check_name(name: Any) -> str:
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise errors.FeatureViewError(
+            f"{name!r} cannot name a directory: a name that is kept in files has at most 63 "
+            "letters, digits and underscores and does not start with a digit"
+        )
+    return name
+
+
 class Registry:
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = os.path.abspath(os.fspath(path))
 
     def _directory(self, kind: str, name: str) -> str:
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise errors.FeatureViewError(
-                f"{name!r} cannot be kept in a registry: a name there has at most 63 letters, "
-                "digits and underscores and does not start with a digit"
-            )
-        return os.path.join(self.path, kind, name)
+        return os.path.join(self.path, kind, check_name(name))
 
     @staticmethod
     def _versions(directory: str) -> list[int]:
@@ -123,6 +127,8 @@ class Registry:
         directory = self.view_directory(name, version)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(directory, VIEW_FILE))
+        for number in self._versions(self._training_datasets(name, version)):
+            self.forget_training_dataset(name, version, number)
         for each in (os.path.join(directory, TRAINING_DATASETS), directory):
             with contextlib.suppress(OSError):
                 os.rmdir(each)
@@ -157,24 +163,33 @@ class Registry:
         documents = {}
         for number in self._versions(directory):
             path = os.path.join(directory, f"{number}.json")
-            # Empty while the version is taken and its data is being read.
+            # Empty while the version is taken and its data is being read, and
+            # after it was deleted.
             with contextlib.suppress(FileNotFoundError):
                 if os.path.getsize(path):
                     documents[number] = _read(path)
         return {number: document for number, document in documents.items() if document}
 
     def delete_training_dataset(self, name: str, version: int, number: int) -> None:
+        """Empties the document of a version, so that its number stays taken."""
+        with contextlib.suppress(FileNotFoundError):
+            os.truncate(os.path.join(self._training_datasets(name, version), f"{number}.json"), 0)
+
+    def forget_training_dataset(self, name: str, version: int, number: int) -> None:
+        """Gives back the number of a version that was not made."""
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(self._training_datasets(name, version), f"{number}.json"))
 
     # Transformation functions.
 
-    def add_function(self, name: str, version: int | None, document: Mapping[str, Any]) -> int:
-        """Keeps a function under the version given, or the next one from 1."""
+    def add_function(
+        self, name: str, version: int | None, document: Mapping[str, Any], first: int = 1
+    ) -> int:
+        """Keeps a function under the version given, or the next one from `first`."""
         directory = self._directory(FUNCTIONS, name)
         os.makedirs(directory, exist_ok=True)
         while True:
-            number = version or max(self._versions(directory), default=0) + 1
+            number = version or max([first - 1, *self._versions(directory)]) + 1
             path = os.path.join(directory, f"{number}.json")
             temporary = os.path.join(directory, f"{uuid.uuid4().hex}.tmp")
             write_document(temporary, document)

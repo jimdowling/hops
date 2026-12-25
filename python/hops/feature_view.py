@@ -116,6 +116,7 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         self._filter_scope = FilterScope(self._query, query)
         # Set for a view that is kept in a registry.
         self._registry: Registry | None = None
+        self._registry_id: str | None = None
         self._datasets: dict[int, TrainingDataset] = {}
         # The functions with the statistics of the training dataset version
         # that was chosen for feature vectors, and for batch data.
@@ -340,8 +341,8 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         return found[0]
 
     def __getattr__(self, name: str) -> Any:
-        # Copying probes names with underscores before there are attributes.
-        if not name.startswith("_"):
+        # Copying probes names before there are attributes.
+        if "_transformations" in self.__dict__:
             try:
                 return self[name]
             except KeyError:
@@ -423,7 +424,8 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
 
         Without a version, and when a function reads statistics and none were
         set by hand, version 1 is used and a `hops.errors.VersionWarning` says
-        so. The arguments that choose and configure clients of Hopsworks have
+        so. Choosing a version ends the use of statistics that were set by
+        hand. The arguments that choose and configure clients of Hopsworks have
         no effect."""
         reject_unknown(
             "init_serving",
@@ -435,13 +437,15 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         functions, version = self._functions_of(training_dataset_version, "initialise serving")
         self._serving_functions = self._batch_functions = functions
         self._serving_version = self._batch_version = version
+        if version is not None:
+            self._transformations.statistics = None
 
     def init_batch_scoring(
         self, training_dataset_version: int | None = None, n_processes: int | None = None
     ) -> None:
         """Chooses the training dataset version whose statistics the
-        transformation functions use for batch data. Without one, see
-        `init_serving`."""
+        transformation functions use for batch data; other reads keep theirs.
+        Without one, see `init_serving`."""
         self._batch_functions, self._batch_version = self._functions_of(
             training_dataset_version, "initialise batch scoring"
         )
@@ -499,6 +503,7 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
                 for version, dataset in list(self._datasets.items())
                 if dataset.read_at is not None
             }
+        self._registered()
         tables = {(table.database, table.name): table for table in self._query.tables}
         documents = self._registry.read_training_datasets(self._name, self._version)
         return {
@@ -517,6 +522,7 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
 
     def _claim_training_dataset(self) -> int:
         if self._registry is not None:
+            self._registered()
             return self._registry.claim_training_dataset(self._name, self._version)
         while True:
             version = max(list(self._datasets), default=0) + 1
@@ -529,13 +535,22 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         if self._registry is None:
             self._datasets[dataset.version] = dataset
             return
+        self._registered()
         self._registry.write_training_dataset(
             self._name, self._version, dataset.version, dataset.to_dict()
         )
 
     def _forget_training_dataset(self, version: int) -> None:
+        """Gives back the number of a version that was not made."""
         if self._registry is None:
             self._datasets.pop(version, None)
+        else:
+            self._registry.forget_training_dataset(self._name, self._version, version)
+
+    def _delete_training_dataset(self, version: int) -> None:
+        if self._registry is None:
+            # Its number stays taken.
+            self._datasets[version] = TrainingDataset(self._name, version)
         else:
             self._registry.delete_training_dataset(self._name, self._version, version)
 
@@ -544,7 +559,9 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
     def update(self) -> FeatureView:
         """Writes the description of the view, which can be set, to the
         registry of its connection."""
-        self._in_registry("update").write_view(self._name, self._version, self._document())
+        registry = self._in_registry("update")
+        document = {**self._registered(), "description": self._description}
+        registry.write_view(self._name, self._version, document)
         return self
 
     def delete(self, force: bool = False) -> None:
@@ -559,7 +576,20 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
             raise errors.FeatureViewError(
                 f"cannot {action} {self!r}: it is not kept in a registry. Give hops.connect one"
             )
+        self._registered()
         return self._registry
+
+    def _registered(self) -> dict[str, Any]:
+        """The document of this view in the registry. Another view can have
+        its name and version by now, which this object must not touch."""
+        document = self._registry.read_view(self._name, self._version)
+        if document is None or document.get("id") != self._registry_id:
+            state = "is not in the registry any more" if document is None else "was replaced"
+            raise errors.FeatureViewError(
+                f"feature view {self._name}, version {self._version}, {state} since this object "
+                "was made: get it again with get_feature_view"
+            )
+        return document
 
     def json(self) -> str:
         """`to_dict` as text."""
@@ -611,6 +641,9 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         modules do when they load, and their definitions. A document is to be
         trusted like code, and one from a source that is not trusted must not
         be loaded.
+
+        The formats 1 and 2 have no training dataset versions, and the
+        snapshots that format 2 has of the last read are not kept.
         """
         if value.get("formatVersion") not in READABLE_VERSIONS:
             raise errors.FeatureViewError(

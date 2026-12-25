@@ -95,6 +95,8 @@ class TransformationFunction:
     # Of a function that is kept in a registry, or that comes with the library.
     version: int | None = None
     registry: Registry | None = None
+    # Of an encoder with its outputs, the function before it had them.
+    unfitted: Udf | None = None
 
     @property
     def name(self) -> str:
@@ -102,7 +104,7 @@ class TransformationFunction:
 
     def __call__(self, *features: str) -> TransformationFunction:
         """A copy bound to other features: see `Udf.__call__`."""
-        return replace(self, udf=self.udf(*features))
+        return replace(self, udf=self.udf(*features), unfitted=None)
 
     def alias(self, *names: str) -> TransformationFunction:
         """Names the outputs: see `Udf.alias`."""
@@ -135,8 +137,13 @@ class TransformationFunction:
                 "the function has no registry to be saved in: make it with "
                 "create_transformation_function of a connection that has one"
             )
-        version = self.registry.add_function(self.name, self.version, self.udf.to_dict())
-        self.version = version
+        from hops.connection import _builtin_functions
+
+        # Version 1 of a built-in name comes with the library.
+        first = 2 if self.name in _builtin_functions() else 1
+        self.version = self.registry.add_function(
+            self.name, self.version, self.udf.to_dict(), first
+        )
 
     def delete(self) -> None:
         """Removes the function from the registry. Feature views that use it
@@ -166,7 +173,10 @@ class TransformationFunction:
         return self.udf.name == ONE_HOT_ENCODER and not self.output_names
 
     def to_dict(self) -> dict[str, Any]:
-        """As `Udf.to_dict`, with the output names the view gave."""
+        """As `Udf.to_dict`, with the output names the view gave, or for an
+        encoder those of before it was fitted."""
+        if self.udf.name == ONE_HOT_ENCODER:
+            return (self.unfitted or self.udf).to_dict()
         return {**self.udf.to_dict(), "outputColumnNames": list(self.output_names)}
 
     def __repr__(self) -> str:
@@ -465,7 +475,12 @@ class Transformations:
         self._inference_helpers = frozenset(inference_helper_columns)
         self._training_helpers = frozenset(training_helper_columns)
         self._helpers = self._inference_helpers | self._training_helpers
-        self._given = (tuple(transformation_functions), tuple(on_demand_functions))
+        # Copies: the functions are bound again when the statistics change, and
+        # the caller can have changed theirs by then.
+        self._given = tuple(
+            tuple(copy.copy(getattr(function, "udf", function)) for function in functions)
+            for functions in (transformation_functions, on_demand_functions)
+        )
         self._statistics: dict[str, dict[str, Any]] = {}
         self._build()
 
@@ -697,8 +712,11 @@ class Transformations:
 
     def label_columns(self, names: Sequence[str]) -> list[str]:
         """Those of `names`, columns of transformed training data, that are
-        labels: the labels of the view and what was computed from them."""
-        return [name for name in names if name in self._label_names]
+        labels: the labels of the view, in its order, and then what was
+        computed from them."""
+        rank = {name: at for at, name in enumerate(self._labels)}
+        labels = [name for name in names if name in self._label_names]
+        return sorted(labels, key=lambda name: rank.get(name, len(rank)))
 
     def _has_labels(self, names: Collection[str]) -> bool:
         return bool(self._labels) and all(label in names for label in self._labels)
@@ -919,7 +937,10 @@ class Transformations:
         table = _as_table(data)
         parameters = _per_row(request_parameters, table.num_rows)
         for name in dict.fromkeys(name for given in parameters or () for name in given):
-            values = pa.array([given.get(name) for given in parameters])
+            values = [None] * table.num_rows
+            if name in table.column_names and any(name not in given for given in parameters):
+                values = table.column(name).to_pylist()
+            values = pa.array([given.get(name, old) for given, old in zip(parameters, values)])
             if name in table.column_names:
                 table = table.set_column(table.column_names.index(name), name, values)
             else:
@@ -1013,7 +1034,8 @@ class Transformations:
 
 
 def _first_output_name(function: TransformationFunction) -> str:
-    if function.output_names:
+    # The outputs of an encoder change with its statistics, its place does not.
+    if function.output_names and function.name != ONE_HOT_ENCODER:
         return function.output_names[0]
     given = function.udf.output_names
     return given[0] if given else f"{function.name}_{'_'.join(function.udf.features)}_"
@@ -1050,6 +1072,7 @@ def _bind_one_hot(
     `alias` starts the names of the outputs.
     Ported from HopsworksUdf._update_return_type_one_hot."""
     [feature] = function.features
+    unfitted = copy.copy(function)
     if feature not in statistics:
         return TransformationFunction(function, MODEL_DEPENDENT, ())
     categories = statistics[feature].get("unique_values")
@@ -1064,7 +1087,7 @@ def _bind_one_hot(
         names = default_output_names(function, MODEL_DEPENDENT) if categories else ()
     elif len(categories) != 1:
         names = tuple(f"{names[0]}_{index}" for index in range(len(categories)))
-    return TransformationFunction(function, MODEL_DEPENDENT, names)
+    return TransformationFunction(function, MODEL_DEPENDENT, names, unfitted=unfitted)
 
 
 def _output_types(graph: TransformationGraph) -> dict[str, str]:

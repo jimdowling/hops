@@ -516,7 +516,7 @@ fv = shared.get_feature_view("customer_spend", version=1)
 | `get_or_create_feature_view(name, query, version, ...)` | The view of that name and version, or else a new one. |
 | `get_feature_views(name)` | Every version. |
 
-`fv.update()` writes a changed `fv.description`, and `fv.delete()` deletes the view with its training dataset versions and their files.
+`fv.update()` writes a changed `fv.description` and nothing else, and `fv.delete()` deletes the view with its training dataset versions and their files. When another program has deleted the view, or made another one of its name and version, these methods and those of its training datasets raise `hops.errors.FeatureViewError`.
 The registry also keeps the training dataset versions of its views and [transformation functions](#keeping-functions).
 
 **Reading a view from a registry executes the code of its transformation functions.** Only those who may run code in the programs that read from the directory should be able to write to it.
@@ -784,12 +784,12 @@ for dataset in fraud.get_training_datasets():
 
 | Method | What it does |
 |---|---|
-| `get_training_data(version)`, `get_train_test_split(version)`, `get_train_validation_test_split(version)` | Read the rows of a version again: the same snapshots, split and statistics. The method has to fit the split of the version. |
+| `get_training_data(version)`, `get_train_test_split(version)`, `get_train_validation_test_split(version)` | Read the rows of a version again: the same snapshots, split and statistics. The method has to fit the split of the version. A version read with `transformed=False` is read that way again. |
 | `create_training_data(...)`, `create_train_test_split(...)`, `create_train_validation_test_split(...)` | Read as the methods above and write the transformed rows to files. They return `(version, None)`: Hopsworks has a job in the second place, and here the files are there when the call returns. The getters read them from the files. |
-| `recreate_training_dataset(version)` | Writes the files of a version again. |
+| `recreate_training_dataset(version)` | Writes the files of a version again, under new names, and deletes the ones before. When it fails the version is as it was. |
 | `get_training_datasets()`, `get_training_dataset_schema(version)`, `get_training_dataset_statistics(version, before_transformation=False)` | What is known of the versions. |
 | `purge_training_data(version)`, `purge_all_training_data()` | Delete the files and keep the version. |
-| `delete_training_dataset(version)`, `delete_all_training_datasets()` | Delete the version with its files. |
+| `delete_training_dataset(version)`, `delete_all_training_datasets()` | Delete the version with its files. Its number is not used again. |
 | `init_serving(version)`, `init_batch_scoring(version)` | Choose the version whose [statistics](#statistics) the transformation functions use. |
 
 - Files are written to `location`, a directory or a URI that `pyarrow.fs.FileSystem.from_uri` takes, or else to the registry of the connection, as `data_format="parquet"`, `"csv"` or `"tsv"`. They hold the primary keys, the event times and the helper columns too, and a getter leaves them out unless it is asked for them.
@@ -1024,15 +1024,15 @@ print(shared.get_transformation_function("market", version=1).udf.name)
 market
 ```
 
-`get_transformation_function(name, version=None)` returns the function, or a list when the name has several versions and none is given; `get_transformation_functions()` returns all of them. The built-in functions are version 1 of their names. A function got this way is used as one made with `@hops.udf`: `shared.get_transformation_function("market", 1)("country")` binds it.
+`get_transformation_function(name, version=None)` returns the function, or a list when the name has several versions and none is given; `get_transformation_functions()` returns all of them. The built-in functions are version 1 of their names, which no other function can be saved as. A function got this way is used as one made with `@hops.udf`: `shared.get_transformation_function("market", 1)("country")` binds it.
 
 ### Statistics
 
 A function that declares `statistics=TransformationStatistics("tier")` reads the statistics of the feature its parameter `tier` is bound to, as `statistics.tier.mean`.
 
 - Each read of training data computes them from its training part, or from all its rows without a split, before any function is applied, and keeps them with the [version](#training-dataset-versions) it makes.
-- `fv.init_serving(training_dataset_version)` chooses the version whose statistics feature vectors and batch data are transformed with, and `fv.init_batch_scoring(training_dataset_version)` chooses for batch data alone. The version is the one the model was trained on. Without a choice it is version 1, with a `VersionWarning`.
-- `fv.statistics` holds those a feature vector is transformed with. It can be set from a dict such as `{"tier": {"mean": 1.5, "std_dev": 0.5}}`, and `fv.fit_statistics(data)` sets it from rows: a pyarrow Table, a DataFrame or a list of dicts with the features as a read with `transformed=False` returns them. Statistics set in one of these ways are used by every read, of training data too, until a version is chosen.
+- `fv.init_serving(training_dataset_version)` chooses the version whose statistics feature vectors and batch data are transformed with, and `fv.init_batch_scoring(training_dataset_version)` chooses for batch data alone. Choosing one with `init_serving` ends the use of statistics that were set by hand. The version is the one the model was trained on. Without a choice it is version 1, with a `VersionWarning`.
+- `fv.statistics` holds those a feature vector is transformed with. It can be set from a dict such as `{"tier": {"mean": 1.5, "std_dev": 0.5}}`, and `fv.fit_statistics(data)` sets it from rows: a pyarrow Table, a DataFrame or a list of dicts with the features as a read with `transformed=False` returns them. Statistics set in one of these ways are used by every read, of training data too, until `init_serving` chooses a version.
 
 Computed are `count`, `num_null_values`, `num_non_null_values` and `completeness` for every type; `min`, `max`, `sum`, `mean`, `std_dev` (of a sample) and `percentiles`, the 99 from the first to the 99th, for numbers; and `exact_num_distinct_values`, and up to 1,000 distinct values `unique_values` and `histogram`, for integers, strings and booleans.
 A function without statistics to read raises `TransformationError` when it runs.

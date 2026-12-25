@@ -440,15 +440,26 @@ class ServingPlan:
 
         keys: list[list[Key | None]] = []
         later: dict[int, list[int]] = {}
+
+        def given_whole(read: Read, at: int) -> bool:
+            return all(name in passed[at] for name in read.features)
+
         for index, read in enumerate(self.reads):
             keys.append([])
             for at, values in enumerate(given):
                 # Other reads can take keys from the row of one that has `follow`.
                 if (
                     passed
-                    and read.features
-                    and not getattr(read, "follow", ())
-                    and all(name in passed[at] for name in read.features)
+                    and given_whole(read, at)
+                    and not (
+                        getattr(read, "follow", ())
+                        and any(
+                            s.follow is not None and s.entry not in values
+                            for other in self.reads
+                            if not given_whole(other, at)
+                            for s in other.keys
+                        )
+                    )
                 ):
                     keys[index].append(None)
                     continue

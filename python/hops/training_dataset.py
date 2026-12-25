@@ -9,9 +9,11 @@ from __future__ import annotations
 import base64
 import random
 import re
+import uuid
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from numbers import Real
 from typing import TYPE_CHECKING, Any
 
 from hops import errors
@@ -98,7 +100,8 @@ class TrainingDataset:
     table that had none; `read_at` the instant, in UTC, that windows of
     aggregates are counted back from. `statistics` are those that the
     transformation functions were fitted with. `location` and `files` are set
-    for a version that was written to storage.
+    for a version that was written to storage. `transformed` is false for one
+    that was read without the model-dependent functions.
     """
 
     name: str
@@ -119,6 +122,7 @@ class TrainingDataset:
     # a text file does not keep.
     columns: Mapping[str, Sequence[str]] = field(default_factory=dict)
     arrow_schema: str | None = None
+    transformed: bool = True
 
     @property
     def training_dataset_type(self) -> str:
@@ -167,6 +171,7 @@ class TrainingDataset:
             "files": dict(self.files),
             "columns": {role: list(names) for role, names in self.columns.items()},
             "arrowSchema": self.arrow_schema,
+            "transformed": self.transformed,
         }
 
     @classmethod
@@ -190,6 +195,7 @@ class TrainingDataset:
             files=value.get("files") or {},
             columns=value.get("columns") or {},
             arrow_schema=value.get("arrowSchema"),
+            transformed=value.get("transformed", True),
         )
 
 
@@ -238,8 +244,8 @@ def event_time(value: Any) -> datetime | None:
 
     A datetime without a zone is in UTC. A string is a date, optionally with
     hours, minutes, seconds and milliseconds, in the forms Hopsworks reads, or
-    an ISO text. An integer is seconds since the epoch when it has at most ten
-    digits, and milliseconds otherwise.
+    an ISO text. A number is seconds since the epoch when its whole part has at
+    most ten digits, and milliseconds otherwise.
     Ported from _convert_event_time_to_timestamp.
     """
     if value is None or value == "":
@@ -248,10 +254,11 @@ def event_time(value: Any) -> datetime | None:
         digits = re.sub(r"[/\- :.]", "", value)
         if digits.isascii() and digits.isdigit() and len(digits) in _DATE_FORMATS:
             return datetime.strptime(digits, _DATE_FORMATS[len(digits)])
-    elif isinstance(value, int) and not isinstance(value, bool):
+    elif isinstance(value, Real) and not isinstance(value, bool):
         if value == 0:
             raise ValueError("Event time should be greater than 0.")
-        if len(str(value)) <= 10:
+        value = value if isinstance(value, float) else int(value)
+        if len(str(int(value))) <= 10:
             value *= 1000
     instant = _instant(value)
     if instant.tzinfo is not None:
@@ -408,17 +415,17 @@ def check_data_format(data_format: str) -> str:
 
 
 def write_files(
-    dataset: TrainingDataset, parts: Mapping[str, pa.Table], *, replace_files: bool = False
+    dataset: TrainingDataset, parts: Mapping[str, pa.Table], *, again: bool = False
 ) -> TrainingDataset:
     """Writes each part as one file under `dataset.location` and returns the
-    dataset with its files. The directory has to be empty or not there, unless
-    the files of the dataset are written again. A file has its name only once
-    it is whole."""
+    dataset with its files. The directory has to be empty or not there. When
+    the files are written `again` they get names of their own instead, and
+    those that are there stay. A file has its name only once it is whole."""
     import pyarrow as pa
     from pyarrow import csv, fs, parquet
 
     filesystem, directory = _filesystem(dataset.location)
-    if not replace_files:
+    if not again:
         selector = fs.FileSelector(directory, allow_not_found=True)
         if filesystem.get_file_info(selector):
             raise errors.FeatureViewError(
@@ -435,12 +442,13 @@ def write_files(
             )
     files = {}
     written = []
+    number = f"0-{uuid.uuid4().hex}" if again else "0"
     try:
         for name, part in parts.items():
-            path = f"{directory}/{name}/part-0.{dataset.data_format}"
+            path = f"{directory}/{name}/part-{number}.{dataset.data_format}"
             filesystem.create_dir(f"{directory}/{name}", recursive=True)
             temporary = path + ".tmp"
-            written.append(temporary)
+            written += [temporary, path]
             with filesystem.open_output_stream(temporary) as stream:
                 if dataset.data_format == "parquet":
                     parquet.write_table(part, stream)

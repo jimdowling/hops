@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import math
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from hops import errors, serving
@@ -134,6 +134,9 @@ class FeatureViewOnline:
             )
         if not len(self._transformations):
             return rows, list(plan.features)
+        if not transform and not on_demand_features:
+            names = self._vector_names()
+            return [{name: row[name] for name in names} for row in rows], names
         # As in Hopsworks: with the model-dependent features come the
         # on-demand ones, which they can be computed from.
         on_demand = on_demand_features or transform
@@ -181,7 +184,8 @@ class FeatureViewOnline:
 
         `request_parameters` gives the inputs of functions that come with the
         request, by name (`FeatureView.request_parameters`); one with the name
-        of a feature replaces the value that was read or passed. With
+        of a feature replaces the value that was read or passed, unless no
+        function is to run. With
         `transform=False` the model-dependent functions do not run, and the
         vector holds the features with the on-demand features; with
         `on_demand_features=False` as well it holds the features alone.
@@ -355,7 +359,8 @@ class FeatureViewOnline:
         `feature_vector` is one vector, a list of vectors, or a DataFrame, and
         None for a view whose features are all on-demand. The result has the
         same form unless `return_type` says otherwise; that of a single vector
-        is a single vector."""
+        is a single vector. The columns of a DataFrame are found by name, and
+        the result has the features of the view in their order."""
         if not self._transformations.on_demand_functions:
             warnings.warn(
                 "Feature view does not have any on-demand features. Returning input feature "
@@ -369,7 +374,7 @@ class FeatureViewOnline:
             form, names = "list", []
         else:
             names = self._vector_names()
-            rows, form, names = _rows_of(feature_vector, names)
+            rows, form = _rows_of(feature_vector, names, self.labels, request_parameters)
         return self._computed(
             self._transformations,
             rows,
@@ -399,7 +404,7 @@ class FeatureViewOnline:
             )
             return feature_vector
         names = self._transformations.columns(self._vector_names(), transform=False)
-        rows, form, names = _rows_of(feature_vector, names)
+        rows, form = _rows_of(feature_vector, names, self.labels)
         return self._computed(
             self._bound_functions(),
             rows,
@@ -430,6 +435,7 @@ class FeatureViewOnline:
             on_demand=on_demand,
         )
         columns = functions.columns(names, transform=transform, on_demand=on_demand)
+        rows = [{name: row[name] for name in columns} for row in rows]
         return _vectors(rows, columns, return_type, batch=len(rows) != 1)
 
     def execute_odts(
@@ -547,9 +553,13 @@ def _alias(serving_keys: Any, entry: Any, method: str, optional: bool = False) -
     return serving_keys
 
 
-def _rows_of(data: Any, names: Sequence[str]) -> tuple[list[dict[str, Any]], str, list[str]]:
-    """Feature vectors as dicts, the return type that has their form, and the
-    names of their features. A DataFrame names its columns itself.
+def _rows_of(
+    data: Any, names: Sequence[str], labels: Collection[str], request_parameters: Any = None
+) -> tuple[list[dict[str, Any]], str]:
+    """Feature vectors of the features `names` as dicts, and the return type
+    that has their form. A DataFrame can have further columns, for the
+    functions to read, and lack those that every row has a request parameter
+    for.
     Ported from VectorServer._check_feature_vectors_type_and_convert_to_dict."""
     module = type(data).__module__.partition(".")[0]
     if module == "pandas":
@@ -557,9 +567,10 @@ def _rows_of(data: Any, names: Sequence[str]) -> tuple[list[dict[str, Any]], str
             {name: None if _is_nan(value) else value for name, value in row.items()}
             for row in data.to_dict(orient="records")
         ]
-        return rows, "pandas", list(data.columns)
+        return _named_rows(rows, data.columns, names, labels, request_parameters), "pandas"
     if module == "polars":
-        return data.to_dicts(), "polars", list(data.columns)
+        rows = data.to_dicts()
+        return _named_rows(rows, data.columns, names, labels, request_parameters), "polars"
     if module == "numpy":
         data = data.tolist()
     if not isinstance(data, (list, tuple)):
@@ -574,7 +585,30 @@ def _rows_of(data: Any, names: Sequence[str]) -> tuple[list[dict[str, Any]], str
             raise errors.FeatureViewError(
                 f"a feature vector has {len(vector)} values where the features are {list(names)}"
             )
-    return [dict(zip(names, vector)) for vector in vectors], "list", list(names)
+    return [dict(zip(names, vector)) for vector in vectors], "list"
+
+
+def _named_rows(
+    rows: list[dict[str, Any]],
+    columns: Sequence[str],
+    names: Sequence[str],
+    labels: Collection[str],
+    request_parameters: Any,
+) -> list[dict[str, Any]]:
+    parameters = request_parameters or {}
+    if isinstance(parameters, Mapping):
+        parameters = [parameters]
+    missing = [
+        name
+        for name in names
+        if name not in columns and not all(name in given for given in parameters)
+    ]
+    if missing:
+        raise errors.FeatureViewError(
+            f"the DataFrame has no columns for the features {missing}; it has {list(columns)}"
+        )
+    order = [*names, *(name for name in columns if name not in names and name not in labels)]
+    return [{name: row.get(name) for name in order} for row in rows]
 
 
 def _is_nan(value: Any) -> bool:
