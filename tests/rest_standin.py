@@ -33,7 +33,14 @@ class Request:
 
     @property
     def operations(self) -> list[dict[str, Any]]:
-        return self.json["operations"]
+        """The operations as the server reads them: columns named beside the operations are
+        those of every read that names none."""
+        request = self.json
+        operations = request["operations"]
+        if "readColumns" in request:
+            for operation in operations:
+                operation["body"].setdefault("readColumns", request["readColumns"])
+        return operations
 
 
 class Standin:

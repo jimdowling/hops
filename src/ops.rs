@@ -465,6 +465,23 @@ impl Client {
             )?);
             places.extend((0..read.keys.num_rows()).map(|row| (part, row)));
         }
+        // Columns that every read of the batch asks for are named once, beside the operations:
+        // the server gives them to each operation that names none.
+        let shared = match operations.split_first() {
+            Some((first, rest))
+                if rest
+                    .iter()
+                    .all(|other| other.read_columns == first.read_columns) =>
+            {
+                first.read_columns.clone()
+            }
+            _ => Vec::new(),
+        };
+        if !shared.is_empty() {
+            for operations in &mut operations {
+                operations.read_columns.clear();
+            }
+        }
         let entry = |at: usize, out: &mut Vec<u8>| {
             let (part, row) = places[at];
             operations[part].entry(row, false, out)
@@ -473,8 +490,8 @@ impl Client {
             .iter()
             .map(|read| Vec::with_capacity(read.keys.num_rows()))
             .collect();
-        for range in self.requests(places.len(), &entry)? {
-            let body = request(range.clone(), &entry)?;
+        for range in self.requests(places.len(), shared.len(), &entry)? {
+            let body = request(range.clone(), &entry, &shared)?;
             let reply = self.exchange(Method::Post, "/batch", &body, timeout, false)?;
             let results = parse::<BatchReply>(&reply)?.result;
             if results.len() != range.len() {
@@ -558,8 +575,8 @@ impl Client {
         entry: impl Fn(usize, &mut Vec<u8>) -> Result<(), Error>,
         timeout: Option<Duration>,
     ) -> Result<usize, Error> {
-        for range in self.requests(count, &entry)? {
-            let body = request(range.clone(), &entry)?;
+        for range in self.requests(count, 0, &entry)? {
+            let body = request(range.clone(), &entry, b"")?;
             let reply = self
                 .exchange(method, path, &body, timeout, true)
                 .map_err(|error| in_request(error, &range, count))?;
@@ -608,25 +625,27 @@ impl Client {
     fn requests(
         &self,
         count: usize,
+        shared: usize,
         entry: &impl Fn(usize, &mut Vec<u8>) -> Result<(), Error>,
     ) -> Result<Vec<Range<usize>>, Error> {
+        let envelope = ENVELOPE + shared;
         let mut ranges = Vec::new();
         let mut scratch = Vec::new();
-        let (mut start, mut bytes) = (0, ENVELOPE);
+        let (mut start, mut bytes) = (0, envelope);
         for at in 0..count {
             scratch.clear();
             entry(at, &mut scratch)?;
-            if scratch.len() + ENVELOPE > self.request_bytes {
+            if scratch.len() + envelope > self.request_bytes {
                 return Err(Error::Invalid(format!(
                     "row {at} makes a request of {} bytes, and the server takes {} in one",
-                    scratch.len() + ENVELOPE,
+                    scratch.len() + envelope,
                     self.request_bytes
                 )));
             }
             let full = at - start >= self.batch_rows || bytes + scratch.len() > self.batch_bytes;
             if full && at > start {
                 ranges.push(start..at);
-                (start, bytes) = (at, ENVELOPE);
+                (start, bytes) = (at, envelope);
             }
             bytes += scratch.len() + 1;
         }
@@ -686,6 +705,7 @@ impl Client {
 fn request(
     range: Range<usize>,
     entry: &impl Fn(usize, &mut Vec<u8>) -> Result<(), Error>,
+    shared: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let mut body = b"{\"operations\":[".to_vec();
     for at in range.clone() {
@@ -694,7 +714,9 @@ fn request(
         }
         entry(at, &mut body)?;
     }
-    body.extend_from_slice(b"]}");
+    body.push(b']');
+    body.extend_from_slice(shared);
+    body.push(b'}');
     Ok(body)
 }
 
@@ -1208,6 +1230,43 @@ mod tests {
                     "readColumns": [{"column": "note"}],
                 },
             }]})
+        );
+    }
+
+    #[test]
+    fn a_batch_read_names_columns_once_when_every_read_asks_for_the_same() {
+        let found = json!({"code": 200, "body": {"operationId": "", "data": {"note": "x"}}});
+        let server = Server::start(vec![
+            ok(&json!({"result": [found, found]}).to_string()),
+            ok(&json!({"result": [found]}).to_string()),
+        ]);
+        let client = server.client_with(Duration::from_secs(5), 2, 1 << 19, || false);
+        let keys = batch(vec![("id", ids(1..4))]);
+        let columns = vec!["note".to_string()];
+        let parts = [Read {
+            table: &orders(),
+            keys: &keys,
+            columns: Some(&columns),
+        }];
+        assert_eq!(client.batch_read(&parts, None).unwrap()[0].len(), 3);
+        let operation = |id: i64| {
+            json!({
+                "method": "POST",
+                "relative-url": "shop/orders/pk-read",
+                "body": {"filters": [{"column": "id", "value": id}]},
+            })
+        };
+        let requests = server.requests();
+        assert_eq!(
+            requests[0].json(),
+            json!({
+                "operations": [operation(1), operation(2)],
+                "readColumns": [{"column": "note"}],
+            })
+        );
+        assert_eq!(
+            requests[1].json(),
+            json!({"operations": [operation(3)], "readColumns": [{"column": "note"}]})
         );
     }
 
