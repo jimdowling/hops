@@ -135,7 +135,7 @@ class TestSave:
         fv.save(path)
 
         document = json.loads(path.read_text(encoding="utf-8"))
-        assert document == fv.to_dict() and document["formatVersion"] == 1
+        assert document == fv.to_dict() and document["formatVersion"] == 2
         assert hops.FeatureView.from_dict(document).to_dict() == fv.to_dict()
         assert os.listdir(tmp_path) == ["accounts.json"]
 

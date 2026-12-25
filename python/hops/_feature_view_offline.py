@@ -6,7 +6,7 @@ training data."""
 from __future__ import annotations
 
 import random
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
     from hops.offline import Offline
     from hops.sql.model import ResolvedFeature, ResolvedQuery
+    from hops.transformation import Transformations
 
 RETURN_TYPES = ("pandas", "polars", "arrow")
 
@@ -31,12 +32,24 @@ class FeatureViewOffline:
     `hops.offline`, and bounds the rows of the view's root table by event
     time: from `start_time` on, before `end_time`. A view whose tables declare
     event times joins them as of the root row's time.
+
+    The transformation functions of the view are applied to what a read
+    returns. With `transformed=False` the model-dependent functions do not
+    run, and the data holds the features with the on-demand features. An
+    input of a function is a column of the data, so the parameter of a
+    request that an on-demand function reads has to be a feature of the view,
+    as a training helper column is: helper columns that a function reads are
+    read for it and are not returned. A function whose input the data does
+    not hold raises `hops.transformation.TransformationError`.
+    `transformation_context` is passed to the functions that have a `context`
+    parameter.
     """
 
     if TYPE_CHECKING:
         resolved: ResolvedQuery
         vector_features: tuple[ResolvedFeature, ...]
         labels: tuple[str, ...]
+        _transformations: Transformations
 
     def get_batch_query(
         self,
@@ -70,12 +83,17 @@ class FeatureViewOffline:
         *,
         offline: Offline,
         return_type: str = "pandas",
+        transformed: bool = True,
+        transformation_context: Mapping[str, Any] | None = None,
     ) -> Any:
-        """The feature vectors of the view, without labels and helper columns."""
+        """The feature vectors of the view, without labels and helper columns:
+        the columns a feature vector read online has. A model-dependent
+        function that reads a label does not run."""
         _check_return_type(return_type)
-        names = [feature.name for feature in self.vector_features]
+        names = self._read_names(labels=False, transformed=transformed)
         table = self._read_offline(offline, names, start_time, end_time)
-        return _convert(self._transform_table(table), return_type)
+        table = self._transformed_table(table, transformed, transformation_context)
+        return _convert(table, return_type)
 
     def training_data(
         self,
@@ -84,12 +102,19 @@ class FeatureViewOffline:
         *,
         offline: Offline,
         return_type: str = "pandas",
+        transformed: bool = True,
+        transformation_context: Mapping[str, Any] | None = None,
     ) -> tuple[Any, Any]:
         """Features and labels of the same rows, as two tables. The labels are
-        None for a view without labels."""
+        None for a view without labels. What a model-dependent function
+        computes from a label is a label.
+
+        When a function reads statistics and the view has none yet, they are
+        fitted on the rows read here."""
         _check_return_type(return_type)
-        table = self._read_training(offline, start_time, end_time)
-        return self._features_and_labels(table, return_type)
+        table = self._read_training(offline, start_time, end_time, transformed)
+        self._fit_once(table, transformed, transformation_context)
+        return self._features_and_labels(table, return_type, transformed, transformation_context)
 
     def train_test_split(
         self,
@@ -100,16 +125,24 @@ class FeatureViewOffline:
         start_time: Any = None,
         end_time: Any = None,
         return_type: str = "pandas",
+        transformed: bool = True,
+        transformation_context: Mapping[str, Any] | None = None,
     ) -> tuple[Any, Any, Any, Any]:
         """Training data in two random parts: `X_train, X_test, y_train,
         y_test`. `test_size` is the share of the rows in the test part,
         between 0 and 1, rounded to whole rows. The rows are read into memory
-        and shuffled there; with a `seed` the same rows give the same parts."""
+        and shuffled there; with a `seed` the same rows give the same parts.
+
+        When a function reads statistics and the view has none yet, they are
+        fitted on the training part, before any function is applied, and kept
+        for every later read: `FeatureView.statistics`."""
         _check_return_type(return_type)
-        table = self._read_training(offline, start_time, end_time)
+        table = self._read_training(offline, start_time, end_time, transformed)
         train, test = _split(table, [test_size], seed)
-        x_train, y_train = self._features_and_labels(train, return_type)
-        x_test, y_test = self._features_and_labels(test, return_type)
+        self._fit_once(train, transformed, transformation_context)
+        options = (return_type, transformed, transformation_context)
+        x_train, y_train = self._features_and_labels(train, *options)
+        x_test, y_test = self._features_and_labels(test, *options)
         return x_train, x_test, y_train, y_test
 
     def train_validation_test_split(
@@ -122,15 +155,19 @@ class FeatureViewOffline:
         start_time: Any = None,
         end_time: Any = None,
         return_type: str = "pandas",
+        transformed: bool = True,
+        transformation_context: Mapping[str, Any] | None = None,
     ) -> tuple[Any, Any, Any, Any, Any, Any]:
         """Training data in three random parts: `X_train, X_val, X_test,
         y_train, y_val, y_test`. See `train_test_split`."""
         _check_return_type(return_type)
-        table = self._read_training(offline, start_time, end_time)
+        table = self._read_training(offline, start_time, end_time, transformed)
         train, validation, test = _split(table, [validation_size, test_size], seed)
-        x_train, y_train = self._features_and_labels(train, return_type)
-        x_val, y_val = self._features_and_labels(validation, return_type)
-        x_test, y_test = self._features_and_labels(test, return_type)
+        self._fit_once(train, transformed, transformation_context)
+        options = (return_type, transformed, transformation_context)
+        x_train, y_train = self._features_and_labels(train, *options)
+        x_val, y_val = self._features_and_labels(validation, *options)
+        x_test, y_test = self._features_and_labels(test, *options)
         return x_train, x_val, x_test, y_train, y_val, y_test
 
     @property
@@ -139,12 +176,47 @@ class FeatureViewOffline:
         data, by (database, table) of RonDB; empty before the first."""
         return dict(getattr(self, "_training_snapshots", {}))
 
-    def _transform_table(self, table: pa.Table, online: bool = False) -> pa.Table:
+    def _transform_table(
+        self,
+        table: pa.Table,
+        online: bool = False,
+        *,
+        transformed: bool = True,
+        transformation_context: Mapping[str, Any] | None = None,
+    ) -> pa.Table:
         """Where transformation functions apply: every table a read returns
         passes through here after it is read and split, before it is divided
         into features and labels and converted. The parts of a split pass in
-        the order train, validation, test."""
-        return table
+        the order train, validation, test. The table holds the features of a
+        vector, the labels for training data, and the helper columns the
+        functions read; what is returned holds no helper columns.
+
+        A view without functions calls this with the table alone."""
+        return self._transformations.apply_table(
+            table, context=transformation_context, transform=transformed, online=online
+        )
+
+    def _transformed_table(
+        self, table: pa.Table, transformed: bool, context: Mapping[str, Any] | None
+    ) -> pa.Table:
+        if not len(self._transformations):
+            return self._transform_table(table)
+        return self._transform_table(table, transformed=transformed, transformation_context=context)
+
+    def _fit_once(
+        self, train: pa.Table, transformed: bool, context: Mapping[str, Any] | None
+    ) -> None:
+        functions = self._transformations
+        if transformed and functions.statistics_features and not functions.statistics:
+            functions.fit(train, raw=True, context=context)
+
+    def _read_names(self, labels: bool, transformed: bool) -> list[str]:
+        """The features an offline read asks for, in the order of the view."""
+        wanted = {feature.name for feature in self.vector_features}
+        wanted.update(self._transformations.inputs(online=False, transform=transformed))
+        if labels:
+            wanted.update(self.labels)
+        return [feature.name for feature in self.resolved.features if feature.name in wanted]
 
     def _read_offline(
         self, offline: Offline, names: Sequence[str], start_time: Any, end_time: Any
@@ -157,16 +229,23 @@ class FeatureViewOffline:
             features=names,
         )
 
-    def _read_training(self, offline: Offline, start_time: Any, end_time: Any) -> pa.Table:
-        wanted = {feature.name for feature in self.vector_features} | set(self.labels)
-        names = [feature.name for feature in self.resolved.features if feature.name in wanted]
+    def _read_training(
+        self, offline: Offline, start_time: Any, end_time: Any, transformed: bool = True
+    ) -> pa.Table:
+        names = self._read_names(labels=True, transformed=transformed)
         table = self._read_offline(offline, names, start_time, end_time)
         self._training_snapshots = offline.snapshots
         return table
 
-    def _features_and_labels(self, table: pa.Table, return_type: str) -> tuple[Any, Any]:
-        table = self._transform_table(table)
-        labels = [name for name in table.column_names if name in self.labels]
+    def _features_and_labels(
+        self,
+        table: pa.Table,
+        return_type: str,
+        transformed: bool = True,
+        context: Mapping[str, Any] | None = None,
+    ) -> tuple[Any, Any]:
+        table = self._transformed_table(table, transformed, context)
+        labels = self._transformations.label_columns(table.column_names)
         features = table.drop_columns(labels)
         if not self.labels:
             return _convert(features, return_type), None

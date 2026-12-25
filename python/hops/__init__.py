@@ -19,6 +19,7 @@ from hops.offline import offline
 from hops.query import Query
 from hops.schema import Column, ColumnType, Index, Ring, TableSchema
 from hops.table import Table
+from hops.udf import udf
 
 __version__ = "5.5.0"
 
@@ -45,4 +46,5 @@ __all__ = [
     "__version__",
     "connect",
     "offline",
+    "udf",
 ]

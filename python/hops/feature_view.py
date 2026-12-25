@@ -17,11 +17,15 @@ from hops._feature_view_online import FeatureViewOnline
 from hops.query import Query
 from hops.resolve import AliasConvention, resolve, serving_keys
 from hops.sql.model import COLUMN, ResolvedFeature, ResolvedQuery, ServingKey
+from hops.transformation import TransformationFunction, Transformations, TransformedFeature
+from hops.udf import Udf
 
 if TYPE_CHECKING:
     from hops.connection import Connection
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+# Version 1 has no transformation functions and no statistics.
+READABLE_VERSIONS = (1, 2)
 
 
 class FeatureView(FeatureViewOnline, FeatureViewOffline):
@@ -33,10 +37,17 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
     not part of a feature vector. `training_helper_columns` are read for
     training only on request and are not part of a feature vector.
 
+    `transformation_functions` are the model-dependent functions of the view
+    and `on_demand_functions` its on-demand ones, each made with `hops.udf`.
+    They are applied to every read, to feature vectors and to batch and
+    training data alike: see `hops.transformation.Transformations`.
+
     The query is resolved when the view is made, so a view that exists is one
     whose statements can be generated. Raises `hops.errors.QueryError` for a
-    query that does not resolve and `hops.errors.FeatureViewError` for a role
-    given to a name that is not a feature of the query.
+    query that does not resolve, `hops.errors.FeatureViewError` for a role
+    given to a name that is not a feature of the query, and
+    `hops.transformation.TransformationError`, which is one of those, for functions that
+    cannot work on the view.
     """
 
     def __init__(
@@ -48,6 +59,8 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         labels: Sequence[str] = (),
         inference_helper_columns: Sequence[str] = (),
         training_helper_columns: Sequence[str] = (),
+        transformation_functions: Sequence[Udf] = (),
+        on_demand_functions: Sequence[Udf] = (),
         description: str = "",
         connection: Connection | None = None,
     ):
@@ -100,6 +113,14 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
             if node.outputs and all(output.name in label_names for output in node.outputs)
         ]
         self._serving_keys = serving_keys(self._resolved, label_only)
+        self._transformations = Transformations(
+            {feature.name: feature.type for feature in self._resolved.features},
+            labels=self._labels,
+            inference_helper_columns=self._inference_helper_columns,
+            training_helper_columns=self._training_helper_columns,
+            transformation_functions=transformation_functions,
+            on_demand_functions=on_demand_functions,
+        )
 
     @property
     def name(self) -> str:
@@ -154,8 +175,65 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
     def serving_keys(self) -> tuple[ServingKey, ...]:
         return self._serving_keys
 
+    @property
+    def transformation_functions(self) -> tuple[TransformationFunction, ...]:
+        """The model-dependent functions, in the order given, each with the
+        names of its outputs."""
+        return self._transformations.transformation_functions
+
+    @property
+    def on_demand_functions(self) -> tuple[TransformationFunction, ...]:
+        """The on-demand functions, in the order given, each with the names
+        of its outputs."""
+        return self._transformations.on_demand_functions
+
+    @property
+    def request_parameters(self) -> tuple[str, ...]:
+        """The inputs of the functions that an online read takes from its
+        `request_parameters`: those that are no feature of a vector, no
+        inference helper column and no output of a function."""
+        return self._transformations.request_parameters
+
+    @property
+    def transformed_features(self) -> tuple[TransformedFeature, ...]:
+        """The features of a feature vector after transformation, in order,
+        with their types: `vector_features` for a view without functions."""
+        return self._transformations.features([feature.name for feature in self.vector_features])
+
+    @property
+    def statistics(self) -> dict[str, dict[str, Any]]:
+        """The statistics that the model-dependent functions read, by feature.
+        Empty until they are fitted, or set here from a dict such as
+        `{"amount": {"mean": 3.0, "std_dev": 1.5}}`."""
+        return self._transformations.statistics
+
+    @statistics.setter
+    def statistics(self, statistics: Mapping[str, Mapping[str, Any]] | None) -> None:
+        self._transformations.statistics = statistics
+
+    def fit_statistics(self, data: Any) -> dict[str, dict[str, Any]]:
+        """Computes the statistics that the model-dependent functions read
+        from training rows, keeps them for every later read and returns them.
+
+        `data` is a pyarrow Table, a pandas or polars DataFrame or a list of
+        dicts with the features as a read with `transformed=False` gives them,
+        and with the labels when a function reads statistics of one.
+        `train_test_split` and `train_validation_test_split` do this with
+        their training part when no statistics are there yet.
+        `hops.transformation.compute_statistics` says what is computed.
+        """
+        return self._transformations.fit(data)
+
     def to_dict(self) -> dict[str, Any]:
-        """A JSON document of the view that `from_dict` reads back."""
+        """A JSON document of the view that `from_dict` reads back.
+
+        A transformation function is in it as the text of its definition with
+        the import statements it uses, its mode, the features it is bound to,
+        the features it drops and the names and types of its outputs; the
+        fitted statistics are in it as they are. Raises
+        `hops.transformation.TransformationError` for a function that cannot be rebuilt
+        from its text: see `Udf.source`.
+        """
         return {
             "formatVersion": FORMAT_VERSION,
             "name": self._name,
@@ -165,26 +243,46 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
             "labels": list(self._labels),
             "inferenceHelperColumns": list(self._inference_helper_columns),
             "trainingHelperColumns": list(self._training_helper_columns),
+            "transformationFunctions": [
+                function.to_dict() for function in self.transformation_functions
+            ],
+            "onDemandFunctions": [function.to_dict() for function in self.on_demand_functions],
+            "statistics": self.statistics,
         }
 
     @classmethod
     def from_dict(
         cls, value: Mapping[str, Any], *, connection: Connection | None = None
     ) -> FeatureView:
-        if value.get("formatVersion") != FORMAT_VERSION:
+        """The view of a document of `to_dict`.
+
+        This executes the code the document holds for the transformation
+        functions of the view: their import statements and definitions. A
+        document is to be trusted like code, and one from a source that is
+        not trusted must not be loaded.
+        """
+        if value.get("formatVersion") not in READABLE_VERSIONS:
             raise errors.FeatureViewError(
                 f"cannot read a feature view of format version {value.get('formatVersion')!r}"
             )
-        return cls(
+        view = cls(
             value["name"],
             value["version"],
             Query.from_dict(value["query"], connection=connection),
             labels=value.get("labels", ()),
             inference_helper_columns=value.get("inferenceHelperColumns", ()),
             training_helper_columns=value.get("trainingHelperColumns", ()),
+            transformation_functions=[
+                Udf.from_dict(function) for function in value.get("transformationFunctions", ())
+            ],
+            on_demand_functions=[
+                Udf.from_dict(function) for function in value.get("onDemandFunctions", ())
+            ],
             description=value.get("description", ""),
             connection=connection,
         )
+        view.statistics = value.get("statistics")
+        return view
 
     def save(self, path: str | os.PathLike[str]) -> None:
         """Writes the view to `path` as the JSON of `to_dict`, for
@@ -192,8 +290,10 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
 
         A file at `path` is replaced. The file is written under another name
         beside it and then renamed, so that a reader finds the old file or the
-        whole new one. Raises TypeError, before anything is written, for a
-        filter value that has no JSON form."""
+        whole new one. Raises, before anything is written, TypeError for a
+        filter value or a statistic that has no JSON form and
+        `hops.transformation.TransformationError` for a transformation function that
+        cannot be saved."""
         text = json.dumps(self.to_dict(), indent=2) + "\n"
         path = os.fspath(path)
         temporary = f"{path}.{uuid.uuid4().hex}.tmp"

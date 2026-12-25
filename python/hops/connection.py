@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from hops.feature_view import FeatureView
     from hops.query import Query
+    from hops.udf import Udf
 
 API_VERSION = "0.1.0"
 
@@ -302,19 +303,23 @@ class Connection:
         labels: Sequence[str] = (),
         inference_helper_columns: Sequence[str] = (),
         training_helper_columns: Sequence[str] = (),
+        transformation_functions: Sequence[Udf] = (),
+        on_demand_functions: Sequence[Udf] = (),
         description: str = "",
         online: bool = True,
     ) -> FeatureView:
         """A feature view over `query` that reads through this connection.
 
-        The roles name features of the query, as `hops.FeatureView` takes them. With `online`,
-        the view is compiled for online reads now, and one that cannot be read online is
-        refused here with a `hops.errors.UnservableError` that says why. Without it the view
-        is for offline reads, and its first online read raises that error.
+        The roles name features of the query, and `transformation_functions` and
+        `on_demand_functions` are functions made with `hops.udf`, as `hops.FeatureView` takes
+        them. With `online`, the view is compiled for online reads now, and one that cannot be
+        read online is refused here with a `hops.errors.UnservableError` that says why.
+        Without it the view is for offline reads, and its first online read raises that error.
 
         Raises `hops.errors.QueryError` for a query that does not resolve and
         `hops.errors.FeatureViewError` for a role given to a name that is not a feature of
-        the query. Sends nothing.
+        the query, or for transformation functions that cannot work on the view. Sends
+        nothing.
         """
         from hops.feature_view import FeatureView
 
@@ -325,6 +330,8 @@ class Connection:
             labels=labels,
             inference_helper_columns=inference_helper_columns,
             training_helper_columns=training_helper_columns,
+            transformation_functions=transformation_functions,
+            on_demand_functions=on_demand_functions,
             description=description,
             connection=self,
         )
@@ -335,6 +342,10 @@ class Connection:
     def load_feature_view(self, path: str | os.PathLike[str]) -> FeatureView:
         """Reads a feature view from a file that `FeatureView.save` wrote, to read through
         this connection.
+
+        Loading a view executes the code the file holds for its transformation functions:
+        their import statements and definitions. A view file is to be trusted like code, and
+        one from a source that is not trusted must not be loaded.
 
         The tables of the view are as the file describes them. Each is compared with the
         table on the server, in one schema request per table: a different primary key, a

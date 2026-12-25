@@ -71,3 +71,19 @@ Hopsworks serves a view through the REST server's feature store calls, which rea
 - **A collect or an aggregate that is not point-in-time** over a table with a time-to-live leaves out the rows whose time-to-live column is at or before the time of the read minus the time-to-live, in every read. Hopsworks adds this bound to the stored query of a feature view only, and on the event time.
 - **A plain table with a time-to-live** is read whole offline, as in Hopsworks. The bound applies to collected and aggregated tables.
 - **The start time of a read** whose root is collected or aggregated in a point-in-time query selects the root's rows after their windows are computed, so the first rows keep the events before it, as in Hopsworks. The end time filters the root's rows before they are collected or aggregated.
+
+## Transformation functions
+
+The decorator, the modes, the binding of inputs by argument name, aliases, drops, the default output names and the order of execution are those of Hopsworks.
+
+- **On-demand functions** are given to the feature view. Hopsworks attaches them to feature groups. Their outputs follow the features of the vector.
+- **Types.** Inputs are cast to the declared type of their feature and outputs to the declared return type, in every mode and in both reads. Hopsworks does so for arrow mode only.
+- **Missing values.** A python function gets None for a missing value offline too, where Hopsworks gives NaN for a number. A NaN result is stored as missing in both reads.
+- **A timestamp result** is UTC without a zone; Hopsworks gives it the zone of the process. `datetime.time` is not an output type.
+- **In an online batch** only pandas functions are called once per vector. Hopsworks calls every function per vector as soon as one pandas function is attached.
+- **`transform=False` and `transformed=False`** leave out the model-dependent functions only; on-demand features are always computed.
+- **Inputs online** are taken from the request parameters, then the vector, then the entry. Offline a request parameter has to be a feature of the view, typically a training helper column; a helper column that a function reads is read for it.
+- **Statistics** are computed locally from the training rows: count, nulls, min, max, sum, mean and sample standard deviation for numbers; the distinct count and up to 1,000 distinct values for integers, strings and booleans. There are no percentiles or histograms. They are kept on the view and in its file. A training read fits them, on the training part of a split, only when the view has none.
+- **Refused when the view is made:** an input of a model-dependent function that is neither a feature nor an output of another function; an output with the name of a column its function does not read; an on-demand function that reads a label. A model-dependent function that reads a label runs only on data that holds the labels, as in Hopsworks.
+- **A saved function** is its definition and the imports it uses. Loading a view executes that code, so a view file is to be trusted like code. A function that uses other names of its module, or variables of an enclosing function, cannot be saved.
+- Not available: the built-in functions of Hopsworks (scalers, encoders, imputers), Spark, the process pool.

@@ -13,6 +13,7 @@ from hops import errors, serving
 if TYPE_CHECKING:
     from hops.connection import Connection
     from hops.sql.model import ResolvedFeature, ResolvedQuery, ServingKey
+    from hops.transformation import Transformations
 
 VECTOR_TYPES = ("list", "pandas", "polars", "numpy")
 HELPER_TYPES = ("pandas", "dict", "polars")
@@ -37,6 +38,12 @@ class FeatureViewOnline:
     The filter of the query applies to the rows a collect or an aggregate
     folds. A table that is read by primary key gives the row of its key whether
     or not the filter holds for it, as in Hopsworks.
+
+    The transformation functions of the view are applied to the feature
+    vectors it returns. An input of a function is taken from the
+    `request_parameters` of the read, then from the vector, then from the
+    entry. An inference helper column that a function reads is read with the
+    vector. A model-dependent function that reads a label does not run.
     """
 
     if TYPE_CHECKING:
@@ -47,6 +54,7 @@ class FeatureViewOnline:
         labels: tuple[str, ...]
         inference_helper_columns: tuple[str, ...]
         serving_keys: tuple[ServingKey, ...]
+        _transformations: Transformations
 
     def init_serving(self) -> None:
         """Compiles the serving plans of the view now. Sends nothing."""
@@ -56,8 +64,13 @@ class FeatureViewOnline:
     def _vector_plan(self) -> serving.ServingPlan:
         plan = getattr(self, "_compiled_vector_plan", None)
         if plan is None:
+            read = {feature.name for feature in self.vector_features}
+            read.update(self._transformations.inputs(online=True))
             plan = serving.compile_plan(
-                self.resolved, self.serving_keys, self.vector_features, self.labels
+                self.resolved,
+                self.serving_keys,
+                [feature for feature in self.features if feature.name in read],
+                self.labels,
             )
             self._compiled_vector_plan = plan
         return plan
@@ -85,14 +98,51 @@ class FeatureViewOnline:
         return connection
 
     def _transform_rows(
-        self, rows: list[dict[str, Any]], online: bool = True
+        self,
+        rows: list[dict[str, Any]],
+        online: bool = True,
+        *,
+        entries: Sequence[Mapping[str, Any]] | None = None,
+        request_parameters: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        transform: bool = True,
+        transformation_context: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Where transformation functions apply: `rows` are the feature
-        vectors of a read, each a dict of the vector features in order, final
-        but for the transformations. What is returned is given to the caller
-        in the return type asked for, with the keys of the first row as the
-        columns."""
-        return rows
+        vectors of a read, each a dict of the vector features in order and of
+        the helper columns the functions read, final but for the
+        transformations. What is returned is given to the caller in the return
+        type asked for, with the keys of the first row as the columns.
+
+        A view without functions calls this with the rows alone."""
+        return self._transformations.apply_rows(
+            rows,
+            entries=entries,
+            request_parameters=request_parameters,
+            context=transformation_context,
+            transform=transform,
+            online=online,
+        )
+
+    def _transformed_vectors(
+        self,
+        plan: serving.ServingPlan,
+        rows: list[dict[str, Any]],
+        entries: Sequence[Mapping[str, Any]],
+        request_parameters: Any,
+        transform: bool,
+        transformation_context: Mapping[str, Any] | None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """The vectors of a read after transformation, and their columns."""
+        if not len(self._transformations):
+            return self._transform_rows(rows), list(plan.features)
+        rows = self._transform_rows(
+            rows,
+            entries=entries,
+            request_parameters=request_parameters,
+            transform=transform,
+            transformation_context=transformation_context,
+        )
+        return rows, self._transformations.columns(plan.features, transform=transform)
 
     def get_feature_vector(
         self,
@@ -102,9 +152,22 @@ class FeatureViewOnline:
         allow_missing: bool = False,
         timeout: float | None = None,
         serving_keys: Mapping[str, Any] | None = None,
+        request_parameters: Mapping[str, Any] | None = None,
+        transform: bool = True,
+        transformation_context: Mapping[str, Any] | None = None,
     ) -> Any:
         """Reads the feature vector of one entry: the vector features of the
-        view in order, without labels and helper columns.
+        view in order, without labels and helper columns, and with the
+        transformation functions of the view applied: `transformed_features`.
+
+        `request_parameters` gives the inputs of functions that come with the
+        request, by name (`FeatureView.request_parameters`); one with the name
+        of a feature replaces the value that was read. With `transform=False`
+        the model-dependent functions do not run, and the vector holds the
+        features with the on-demand features. `transformation_context` is
+        passed to the functions that have a `context` parameter. A function
+        whose input no source gives, or whose statistics are not fitted,
+        raises `hops.transformation.TransformationError`.
 
         `return_type` is `"list"` for the values, `"numpy"` for an array of
         them (of numbers when every value is one, of objects otherwise), and
@@ -125,13 +188,14 @@ class FeatureViewOnline:
         """
         _check(return_type, VECTOR_TYPES)
         plan = self._vector_plan()
+        entries = [_alias(entry, serving_keys)]
         rows = plan.read(
-            self._online_connection(),
-            [_alias(entry, serving_keys)],
-            allow_missing=allow_missing,
-            timeout=timeout,
+            self._online_connection(), entries, allow_missing=allow_missing, timeout=timeout
         )
-        return _vectors(self._transform_rows(rows), plan.features, return_type, batch=False)
+        rows, names = self._transformed_vectors(
+            plan, rows, entries, request_parameters, transform, transformation_context
+        )
+        return _vectors(rows, names, return_type, batch=False)
 
     def get_feature_vectors(
         self,
@@ -141,15 +205,23 @@ class FeatureViewOnline:
         allow_missing: bool = False,
         timeout: float | None = None,
         serving_keys: Sequence[Mapping[str, Any]] | None = None,
+        request_parameters: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        transform: bool = True,
+        transformation_context: Mapping[str, Any] | None = None,
     ) -> Any:
         """Reads one feature vector per entry, in the order of the entries: a
         list of lists, a two-dimensional array, or a DataFrame with a row per
         entry. The arguments are those of `get_feature_vector`, and the
         aggregation windows of all entries end at one instant.
+        `request_parameters` is one dict for every entry or a list with one
+        for each.
 
         Tables read by primary key take one request for the whole batch, and
         an aggregate with an entity key of one column one statement for many
-        entities. A collect is read entity by entity.
+        entities. A collect is read entity by entity. A transformation
+        function in arrow mode is called once with all vectors, one in python
+        mode once for each, and one in pandas mode once for each with Series
+        of one value, as in Hopsworks.
         """
         _check(return_type, VECTOR_TYPES)
         plan = self._vector_plan()
@@ -159,7 +231,10 @@ class FeatureViewOnline:
             rows = plan.read(
                 self._online_connection(), entries, allow_missing=allow_missing, timeout=timeout
             )
-        return _vectors(self._transform_rows(rows), plan.features, return_type, batch=True)
+        rows, names = self._transformed_vectors(
+            plan, rows, entries, request_parameters, transform, transformation_context
+        )
+        return _vectors(rows, names, return_type, batch=True)
 
     def get_inference_helper(
         self,
@@ -226,8 +301,9 @@ class FeatureViewOnline:
 
         The entry gives the entity key: the primary key without the order
         column. `timeout`, in seconds, bounds the request in place of the
-        connection's timeout. Raises `FeatureViewError` for a view of any
-        other shape.
+        connection's timeout. The rows are as they are stored: transformation
+        functions are not applied. Raises `FeatureViewError` for a view of
+        any other shape.
         """
         _check(return_type, SCAN_TYPES)
         names, rows = serving.scan_rows(
