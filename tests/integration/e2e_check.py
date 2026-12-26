@@ -657,12 +657,12 @@ def modelled(row, fitted):
         code = countries.index(country) if country in countries else -1
     return {
         **{name: row[name] for name in MODEL if name in row},
+        "c_country_code": code,
+        "p_age_hours": None if age is None else age / dt.timedelta(hours=1),
+        "p_stale": None if age is None else age > dt.timedelta(days=1),
         "p_score_scaled": None
         if row["p_score"] is None
         else (row["p_score"] - score["mean"]) / score["std_dev"],
-        "p_age_hours": None if age is None else age / dt.timedelta(hours=1),
-        "p_stale": None if age is None else age > dt.timedelta(days=1),
-        "c_country_code": code,
         "is_fraud": row["is_fraud"],
     }
 
