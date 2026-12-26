@@ -12,7 +12,9 @@
 //! the double nearest to it. A whole-number FLOAT or DOUBLE arrives as a JSON integer from a
 //! primary key read. `decode` takes all of these.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -28,7 +30,10 @@ use arrow::datatypes::{
 };
 use base64::Engine as _;
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// One row of a reply: column name to value, in the order the server wrote them.
 pub type Row = serde_json::Map<String, Value>;
@@ -891,6 +896,92 @@ fn digits(bytes: &[u8]) -> Option<u32> {
 
 /// A row that was read: column names and cells, in the order the server sent the columns.
 pub type Cells = Vec<(String, Cell)>;
+
+/// Reads the rows of one table from the text of their JSON, without a tree of values between.
+pub struct RowReader<'k> {
+    kinds: HashMap<&'k str, &'k Kind>,
+    /// The columns of the row before, by position: the rows of a reply have the same.
+    seen: Vec<(String, Option<&'k Kind>)>,
+}
+
+impl<'k> RowReader<'k> {
+    pub fn new(columns: &'k [Column]) -> RowReader<'k> {
+        RowReader {
+            kinds: columns
+                .iter()
+                .map(|column| (column.name.as_str(), &column.kind))
+                .collect(),
+            seen: Vec::new(),
+        }
+    }
+
+    /// The cells of `{"data": {column: value, ...}}`, as `rows` gives them. `None` for a body
+    /// that is not that or has a value its column cannot hold, for `rows` to say what is wrong.
+    pub fn read(&mut self, body: &str) -> Option<Cells> {
+        #[derive(Deserialize)]
+        struct Body<'a> {
+            #[serde(borrow)]
+            data: Fields<'a>,
+        }
+        let fields = serde_json::from_str::<Body>(body).ok()?.data.0;
+        let mut cells = Vec::with_capacity(fields.len());
+        for (at, (name, value)) in fields.into_iter().enumerate() {
+            if self.seen.get(at).is_none_or(|(known, _)| *known != name) {
+                let kind = self.kinds.get(name.as_ref()).copied();
+                self.seen.truncate(at);
+                self.seen.push((name.to_string(), kind));
+            }
+            cells.push((name.into_owned(), cell(self.seen[at].1, value.get())?));
+        }
+        Some(cells)
+    }
+}
+
+/// The members of a JSON object in their order, each with the text of its value.
+struct Fields<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Fields<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members;
+        impl<'de> Visitor<'de> for Members {
+            type Value = Vec<(Cow<'de, str>, &'de RawValue)>;
+
+            fn expecting(&self, out: &mut fmt::Formatter) -> fmt::Result {
+                out.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some(Name(name)) = map.next_key()? {
+                    members.push((name, map.next_value()?));
+                }
+                Ok(members)
+            }
+        }
+        #[derive(Deserialize)]
+        struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
+        deserializer.deserialize_map(Members).map(Fields)
+    }
+}
+
+/// Reads the JSON `text` of one value, as `decode` does.
+fn cell(kind: Option<&Kind>, text: &str) -> Option<Cell> {
+    let quick = match kind {
+        _ if text == "null" => Some(Cell::Null),
+        Some(Kind::Integer { .. }) => text.parse().ok().map(Cell::Int),
+        // JSON has no other text that starts like a number, such as "inf" and "nan".
+        Some(Kind::Double) if text.starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {
+            text.parse().ok().map(Cell::Float)
+        }
+        Some(Kind::Text) => text
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+            .filter(|text| !text.contains('\\'))
+            .map(|text| Cell::Text(text.to_string())),
+        _ => None,
+    };
+    quick.or_else(|| decode(kind, serde_json::from_str(text).ok()?).ok())
+}
 
 /// Reads rows cell by cell. A column that `columns` does not name is read without a kind. A
 /// missing row stays missing.
@@ -1762,6 +1853,79 @@ mod tests {
         );
         let error = rows(vec![row(r#"{"day": 5}"#)], &columns).unwrap_err();
         assert_eq!(error, "column 'day': 5 is not a date");
+    }
+
+    #[test]
+    fn a_row_reads_the_same_with_and_without_a_tree_of_values() {
+        let kinds = [
+            integer_kind(64, false),
+            integer_kind(64, true),
+            Kind::Double,
+            Kind::Float,
+            Kind::Text,
+            Kind::Boolean,
+            Kind::Decimal {
+                precision: 10,
+                scale: 2,
+                unsigned: false,
+            },
+            Kind::Date,
+            Kind::Datetime,
+            Kind::Bytes,
+            Kind::Other,
+        ];
+        let values = [
+            "null",
+            "0",
+            "-0",
+            "-7",
+            "9223372036854775807",
+            "9223372036854775808",
+            "18446744073709551616",
+            "1.0",
+            "-1.5e3",
+            "1e999",
+            "0.1",
+            "true",
+            r#""""#,
+            r#""plain""#,
+            r#""å 数""#,
+            r#""a \"quoted\" \u00e5\n""#,
+            r#""null""#,
+            r#""12.50""#,
+            r#""nan""#,
+            r#""2026-12-26""#,
+            r#""2026-12-26 01:02:03.5""#,
+            r#""AAE=""#,
+            "[1, 2]",
+            r#"{"a": 1}"#,
+        ];
+        for kind in kinds.iter().map(Some).chain([None]) {
+            let columns: Vec<Column> = kind.cloned().map(column).into_iter().collect();
+            for value in values {
+                let row = format!(r#"{{"c": {value}, "other": 1}}"#);
+                let slow = rows(vec![Some(serde_json::from_str(&row).unwrap())], &columns);
+                let mut reader = RowReader::new(&columns);
+                for _ in 0..2 {
+                    let quick = reader.read(&format!(r#"{{"data": {row}}}"#));
+                    assert_eq!(
+                        quick,
+                        slow.clone().ok().map(|mut rows| rows.remove(0).unwrap()),
+                        "{value} as {kind:?}"
+                    );
+                }
+            }
+        }
+        let mut reader = RowReader::new(&[]);
+        for (body, first) in [
+            (r#"{"data": {"a": 1, "b": 2}}"#, "a"),
+            (r#"{"data": {"b": 1}}"#, "b"),
+        ] {
+            assert_eq!(reader.read(body).unwrap()[0].0, first);
+        }
+        for body in ["null", "{}", r#"{"data": null}"#, r#"{"data": [1]}"#] {
+            assert_eq!(reader.read(body), None);
+        }
     }
 
     #[test]

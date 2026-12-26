@@ -35,6 +35,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from hops import errors
@@ -153,6 +154,20 @@ class PointRead:
     @property
     def features(self) -> tuple[str, ...]:
         return (*(name for name, _ in self.key_outputs), *(name for name, _ in self.outputs))
+
+    @cached_property
+    def _named_as_read(self) -> bool:
+        return not self.follow and all(name == column for name, column in self.outputs)
+
+    def fill(self, vector: dict[str, Any], key: Key, row: Mapping[str, Any]) -> None:
+        """Puts the features of a row that was found into `vector`, which has
+        None for each of them."""
+        for name, position in self.key_outputs:
+            vector[name] = key[position]
+        if self._named_as_read:
+            vector.update(row)
+        else:
+            vector.update((name, row.get(column)) for name, column in self.outputs)
 
     def vector(self, key: Key, row: Mapping[str, Any] | None) -> dict[str, Any]:
         vector = {name: key[position] for name, position in self.key_outputs}
@@ -508,6 +523,9 @@ class ServingPlan:
         for index, read in enumerate(self.reads):
             results = found.get(index, {})
             for at, key in enumerate(keys[index]):
+                if not passed and key in results and isinstance(read, PointRead):
+                    read.fill(vectors[at], key, results[key])
+                    continue
                 vector = None if key is None else read.vector(key, results.get(key))
                 for name in read.features:
                     if passed and name in passed[at]:

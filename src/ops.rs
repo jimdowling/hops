@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 use arrow::array::RecordBatch;
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::client::{Client, Failure, Method};
-use crate::convert::{Column, Encoder, Row, json_string};
+use crate::convert::{self, Cells, Column, Encoder, Row, RowReader, json_string};
 
 /// Further attempts of a read that could not connect.
 const READ_RETRIES: u32 = 2;
@@ -313,16 +314,16 @@ impl Operations {
 }
 
 #[derive(Deserialize)]
-struct BatchReply {
-    #[serde(default)]
-    result: Vec<OperationReply>,
+struct BatchReply<'a> {
+    #[serde(default, borrow)]
+    result: Vec<OperationReply<'a>>,
 }
 
 #[derive(Deserialize)]
-struct OperationReply {
+struct OperationReply<'a> {
     code: u16,
-    #[serde(default)]
-    body: Value,
+    #[serde(default, borrow)]
+    body: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -451,6 +452,38 @@ impl Client {
         parts: &[Read],
         timeout: Option<Duration>,
     ) -> Result<Vec<Vec<Option<Row>>>, Error> {
+        self.batch(parts, timeout, |_, body| found(body))
+    }
+
+    /// As `batch_read`, with the values of the rows read for the kinds of their columns.
+    pub fn batch_read_cells(
+        &self,
+        parts: &[Read],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Vec<Option<Cells>>>, Error> {
+        let mut readers: Vec<RowReader> = parts
+            .iter()
+            .map(|part| RowReader::new(&part.table.columns))
+            .collect();
+        self.batch(parts, timeout, |part, body| {
+            match readers[part].read(body) {
+                Some(cells) => Ok(cells),
+                // Again as any reply is read, for the values and the errors of that.
+                None => {
+                    let row = convert::rows(vec![Some(found(body)?)], &parts[part].table.columns);
+                    Ok(row.map_err(Error::Invalid)?.remove(0).unwrap_or_default())
+                }
+            }
+        })
+    }
+
+    /// Sends the reads of `batch_read`. `row` makes the row of a part from the body of a result.
+    fn batch<T>(
+        &self,
+        parts: &[Read],
+        timeout: Option<Duration>,
+        mut row: impl FnMut(usize, &str) -> Result<T, Error>,
+    ) -> Result<Vec<Vec<Option<T>>>, Error> {
         let mut operations = Vec::with_capacity(parts.len());
         let mut places = Vec::new();
         for (part, read) in parts.iter().enumerate() {
@@ -486,7 +519,7 @@ impl Client {
             let (part, row) = places[at];
             operations[part].entry(row, false, out)
         };
-        let mut rows: Vec<Vec<Option<Row>>> = parts
+        let mut rows: Vec<Vec<Option<T>>> = parts
             .iter()
             .map(|read| Vec::with_capacity(read.keys.num_rows()))
             .collect();
@@ -502,24 +535,20 @@ impl Client {
                 )));
             }
             for (at, result) in range.zip(results) {
+                let part = places[at].0;
+                let body = result.body.map_or("null", RawValue::get);
                 let row = match result.code {
-                    200 => match result.body {
-                        Value::Object(mut body) => match body.remove("data") {
-                            Some(Value::Object(data)) => Some(data),
-                            _ => return Err(unreadable("a read result without data".to_string())),
-                        },
-                        _ => return Err(unreadable("a read result without a body".to_string())),
-                    },
+                    200 => Some(row(part, body)?),
                     404 => None,
                     status => {
                         return Err(Error::Status {
                             status,
-                            message: result.body.to_string(),
+                            message: parse::<Value>(body.as_bytes())?.to_string(),
                             failed: Vec::new(),
                         });
                     }
                 };
-                rows[places[at].0].push(row);
+                rows[part].push(row);
             }
         }
         Ok(rows)
@@ -784,6 +813,17 @@ fn parse<'a, T: Deserialize<'a>>(reply: &'a [u8]) -> Result<T, Error> {
 }
 
 /// A reply to a read, with status 200, that does not read as what the call returns.
+/// The row in the body of a result of a batch.
+fn found(body: &str) -> Result<Row, Error> {
+    match parse(body.as_bytes())? {
+        Value::Object(mut body) => match body.remove("data") {
+            Some(Value::Object(data)) => Ok(data),
+            _ => Err(unreadable("a read result without data".to_string())),
+        },
+        _ => Err(unreadable("a read result without a body".to_string())),
+    }
+}
+
 fn unreadable(reason: String) -> Error {
     Error::Status {
         status: 200,

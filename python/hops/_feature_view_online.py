@@ -648,7 +648,10 @@ def _vectors(
     if return_type in ("pandas", "polars"):
         return _frame(rows, names, return_type)
     columns = list(rows[0]) if rows else list(names)
-    values = [[row.get(name) for name in columns] for row in rows]
+    try:
+        values = [[*map(row.__getitem__, columns)] for row in rows]
+    except KeyError:
+        values = [[row.get(name) for name in columns] for row in rows]
     if return_type == "list":
         return values if batch else values[0]
     import numpy

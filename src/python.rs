@@ -310,7 +310,7 @@ impl PyClient {
         })?;
         rows.pop()
             .flatten()
-            .map(|cells| py_row(py, cells))
+            .map(|cells| py_row(py, cells, &mut Vec::new()))
             .transpose()
     }
 
@@ -346,6 +346,10 @@ impl PyClient {
                     columns: columns.as_deref(),
                 })
                 .collect();
+            if !arrow {
+                let rows = self.client.batch_read_cells(&reads, timeout)?;
+                return Ok(rows.into_iter().map(Output::Rows).collect());
+            }
             let rows = self.client.batch_read(&reads, timeout)?;
             rows.into_iter()
                 .zip(&parts)
@@ -472,9 +476,10 @@ fn py_output<'py>(py: Python<'py>, output: Output) -> PyResult<Bound<'py, PyAny>
         Output::Batch(batch) => batch.to_pyarrow(py),
         Output::Rows(rows) => {
             let list = PyList::empty(py);
+            let mut names = Vec::new();
             for row in rows {
                 match row {
-                    Some(cells) => list.append(py_row(py, cells)?)?,
+                    Some(cells) => list.append(py_row(py, cells, &mut names)?)?,
                     None => list.append(py.None())?,
                 }
             }
@@ -483,10 +488,22 @@ fn py_output<'py>(py: Python<'py>, output: Output) -> PyResult<Bound<'py, PyAny>
     }
 }
 
-fn py_row(py: Python<'_>, cells: Cells) -> PyResult<Bound<'_, PyDict>> {
+/// `cells` as a dict. `names` has the column names of the row before it as Python strings, by
+/// position: the rows of a reply have the same columns, and a string that is used again keeps
+/// its hash.
+fn py_row<'py>(
+    py: Python<'py>,
+    cells: Cells,
+    names: &mut Vec<(String, Bound<'py, PyString>)>,
+) -> PyResult<Bound<'py, PyDict>> {
     let row = PyDict::new(py);
-    for (name, cell) in cells {
-        row.set_item(name, py_cell(py, cell)?)?;
+    for (at, (name, cell)) in cells.into_iter().enumerate() {
+        if names.get(at).is_none_or(|(known, _)| *known != name) {
+            let text = PyString::new(py, &name);
+            names.truncate(at);
+            names.push((name, text));
+        }
+        row.set_item(&names[at].1, py_cell(py, cell)?)?;
     }
     Ok(row)
 }

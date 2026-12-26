@@ -23,7 +23,7 @@ chrono = { version = "0.4", default-features = false }
 # Must be the pyo3 minor that arrow's pyarrow feature builds against.
 pyo3 = { version = "0.29", features = ["abi3-py310"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "arbitrary_precision"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "arbitrary_precision", "raw_value"] }
 # rustls with its default provider, aws-lc-rs, and the Mozilla root certificates built in.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
