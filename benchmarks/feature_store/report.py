@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prints the tables of README.md from the measured levels in `results/`.
 
-    python report.py --levels 1,32,128 rondb.jsonl lakebase.jsonl
+    python report.py --levels 8,32,128 rondb_aws98.jsonl lakebase_aws.jsonl
 
 Each cell is the 99th percentile of the latency in ms and, in brackets, the requests per
 second. The last column is the highest throughput of any level."""
