@@ -169,3 +169,17 @@ class TestContext:
     def test_it_is_a_dict(self):
         with pytest.raises(TransformationError, match="has to be a dict"):
             builtin.winsorize("x").transformation_context = [1]
+
+
+@pytest.mark.parametrize("scaler", ["min_max_scaler", "standard_scaler", "robust_scaler"])
+@pytest.mark.parametrize("low, high", [(-100, 100), (100, 100)])
+def test_a_scaler_takes_the_whole_range_of_a_narrow_integer(scaler, low, high):
+    functions = Transformations({"x": "tinyint"}, transformation_functions=[FUNCTIONS[scaler]("x")])
+    functions.fit(pa.table({"x": pa.array([low, high] * 50, pa.int8())}))
+    values = [-128, low, high, 127]
+
+    [column] = functions.apply_table(pa.table({"x": pa.array(values, pa.int8())})).columns
+    rows = functions.apply_rows([{"x": value} for value in values])
+
+    assert column.to_pylist() == pytest.approx([next(iter(row.values())) for row in rows])
+    assert column.to_pylist() == sorted(column.to_pylist())

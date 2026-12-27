@@ -301,7 +301,7 @@ What a column of each RonDB type is read as, and what a write to it takes:
 - A DECIMAL is sent with exactly the digits of its column. A value with more decimals than the column's scale, unless they are zeros, or with more digits before the point than the column has room for, raises `ValueError`.
 - A FLOAT read by key comes back with six significant digits, as MySQL prints it; a scan returns the stored value. Use DOUBLE where the digits matter.
 - MySQL stores a boolean as TINYINT(1), which the server reports as an integer. Declaring the column as `boolean` in `schema` reads it as `bool`.
-- Dates and times are those of the years 1 to 9999.
+- Dates and times are those of the years 1 to 9999. A TIMESTAMP column holds those from 1970-01-01 00:00:01 to 2038-01-19 03:14:07 UTC, a YEAR column 1901 to 2155, and a TIME column -838:59:59 to 838:59:59, given as text as `[-]HH:MM[:SS[.ffffff]]`. Other values raise `ValueError`.
 - The values of dict rows are converted by the type of their column. A DataFrame or an Arrow table keeps its own types, and a column that cannot take them raises `ValueError`: an integer column takes the whole-number floats that pandas makes of integers with gaps, a string column takes no numbers.
 - Text is sent as UTF-8. A string column in another character set takes ASCII text only, and one in `ucs2`, `utf16`, `utf16le` or `utf32` cannot be written. Reads convert from every character set.
 - A pandas DataFrame that a read returns has its integer columns in pandas' nullable types, such as `Int64`, so that a key without a row does not turn integers into floats.
@@ -310,7 +310,7 @@ What a column of each RonDB type is read as, and what a write to it takes:
 ### None and NULL
 
 The REST server cannot write NULL.
-A column that a row does not hold is not written: a new row gets the column's default, a stored row keeps its value.
+A column that a row does not hold is not written: a new row gets the column's default, a stored row keeps its value. A row appended to a ring is a new row, also in a slot that held another.
 
 - `insert` and `append` leave a `None` or a null out of its row, so the column gets its default.
 - `update` and `upsert` raise `ValueError` for a `None` or a null, because the stored row would keep a value where NULL was asked for. To keep what is stored, leave the column out of the row.

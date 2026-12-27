@@ -112,6 +112,20 @@ class TestFiles:
         assert files_under(tmp_path)[os.path.relpath(path, tmp_path)] == b"of another"
         assert arrow(fv.get_training_data, 1)[0].num_rows == 39
 
+    def test_a_saved_view_does_not_take_the_files_of_a_later_dataset(self, tmp_path):
+        fv = view()
+        fv.create_training_data(location=str(tmp_path), offline=lake())
+        old = hops.FeatureView.from_dict(fv.to_dict())
+        fv.delete_training_dataset(1)
+        new = view()
+        new.create_training_data(location=str(tmp_path), offline=lake())
+        files = files_under(tmp_path)
+
+        old.delete_training_dataset(1)
+
+        assert files and files_under(tmp_path) == files
+        assert arrow(new.get_training_data, 1)[0].num_rows == 39
+
     def test_a_warning_that_is_an_error_leaves_no_version(self, tmp_path):
         fv = view()
         for read, given in (
@@ -184,6 +198,23 @@ class TestVersions:
         fv.training_data(end_time=hour(5), offline=lake())
 
         assert [each.version for each in fv.get_training_datasets()] == [2]
+
+    def test_a_saved_view_gives_the_number_of_a_deleted_version_to_no_other(self):
+        fv = view(transformation_functions=[standard_scaler("amount")])
+        fv.training_data(offline=lake())
+        fv.init_serving(1)
+        fv.delete_training_dataset(1)
+        loaded = hops.FeatureView.from_dict(json.loads(json.dumps(fv.to_dict())))
+        assert loaded.get_training_datasets() == []
+
+        loaded.training_data(end_time=hour(5), offline=lake())
+
+        assert [each.version for each in loaded.get_training_datasets()] == [2]
+        # The version it served with is gone, and version 2 has other statistics.
+        with pytest.raises(TransformationError, match="fit"):
+            arrow(loaded.get_batch_data)
+        loaded.init_serving(2)
+        assert arrow(loaded.get_batch_data).num_rows
 
     def test_a_chosen_version_ends_the_statistics_set_by_hand(self):
         fv = view(transformation_functions=[standard_scaler("amount")])
@@ -264,6 +295,17 @@ class TestConversion:
 
         assert _convert(table, "python") == [[2**53 + 1, 1.5], [5, None]]
         assert _convert(table, "numpy").tolist()[0] == [2**53 + 1, 1.5]
+
+    def test_large_integers_stay_exact_beside_a_missing_one(self):
+        table = pa.table({"id": pa.array([2**53 + 1, None], pa.int64()), "n": [1, None]})
+
+        frame = _convert(table, "pandas")
+        assert frame["id"].tolist() == [2**53 + 1, pd.NA] and frame["n"].dtype == float
+        assert _convert(table, "numpy")[:, 0].tolist() == [2**53 + 1, None]
+
+    def test_large_integers_beside_text_in_an_array(self):
+        table = pa.table({"id": [2**53 + 1, 5], "s": ["a", "b"]})
+        assert _convert(table, "numpy").tolist() == [[2**53 + 1, "a"], [5, "b"]]
 
     def test_a_missing_number_is_nan_in_an_array_of_numbers(self):
         found = _convert(pa.table({"id": [1, 5], "x": [1.5, None]}), "numpy")

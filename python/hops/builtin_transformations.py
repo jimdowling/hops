@@ -29,6 +29,9 @@ def min_max_scaler(feature: pd.Series, statistics=TransformationStatistics("feat
     # Online, the feature is a single value: a missing one gives NaN, as it does offline.
     if feature is None:
         return float("nan")
+    # As doubles in a table and in a vector alike: the difference of two integers can be
+    # beyond the integer type that a table holds them in.
+    feature = feature.astype("float64") if isinstance(feature, pd.Series) else float(feature)
     min_val = statistics.feature.min
     max_val = statistics.feature.max
     if pd.isna(min_val) or pd.isna(max_val) or max_val == min_val:

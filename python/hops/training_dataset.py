@@ -418,9 +418,11 @@ def write_files(
     dataset: TrainingDataset, parts: Mapping[str, pa.Table], *, again: bool = False
 ) -> TrainingDataset:
     """Writes each part as one file under `dataset.location` and returns the
-    dataset with its files. The directory has to be empty or not there. When
-    the files are written `again` they get names of their own instead, and
-    those that are there stay. A file has its name only once it is whole."""
+    dataset with its files. The directory has to be empty or not there, unless
+    the files are written `again`; those that are there then stay. No two
+    writes give a file the same name, so that a saved view whose files were
+    deleted never takes those of another dataset for its own. A file has its
+    name only once it is whole."""
     import pyarrow as pa
     from pyarrow import csv, fs, parquet
 
@@ -442,7 +444,7 @@ def write_files(
             )
     files = {}
     written = []
-    number = f"0-{uuid.uuid4().hex}" if again else "0"
+    number = f"0-{uuid.uuid4().hex}"
     try:
         for name, part in parts.items():
             path = f"{directory}/{name}/part-{number}.{dataset.data_format}"

@@ -151,6 +151,10 @@ class Registry:
             with contextlib.suppress(FileExistsError), open(path, "x"):
                 return number
 
+    def last_training_dataset(self, name: str, version: int) -> int:
+        """The highest version number given out, 0 before the first."""
+        return max(self._versions(self._training_datasets(name, version)), default=0)
+
     def write_training_dataset(
         self, name: str, version: int, number: int, document: Mapping[str, Any]
     ) -> None:

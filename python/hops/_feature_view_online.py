@@ -628,7 +628,20 @@ def _frame(rows: list[dict[str, Any]], names: Sequence[str], return_type: str) -
     if return_type == "pandas":
         import pandas
 
-        return pandas.DataFrame(rows, columns=columns)
+        frame = pandas.DataFrame(rows, columns=columns)
+        for name in columns:
+            if frame[name].dtype.kind != "f":
+                continue
+            # pandas makes doubles of integers beside a missing value.
+            values = [row.get(name) for row in rows]
+            whole = [value for value in values if value is not None]
+            if all(type(value) is int for value in whole) and any(
+                abs(value) > 2**53 for value in whole
+            ):
+                frame[name] = pandas.Series(
+                    values, dtype="UInt64" if max(whole) >= 2**63 else "Int64", index=frame.index
+                )
+        return frame
     import polars
 
     # Not strict, and inferred from every row: the first value of a column can

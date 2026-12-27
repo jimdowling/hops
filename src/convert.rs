@@ -45,11 +45,12 @@ const MICROS_PER_DAY: i64 = 86_400_000_000;
 /// How the values of a column travel, from the column's type in RonDB.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    /// TINYINT to BIGINT, and YEAR.
+    /// TINYINT to BIGINT.
     Integer {
         bits: u8,
         unsigned: bool,
     },
+    Year,
     Float,
     Double,
     Decimal {
@@ -96,10 +97,7 @@ impl Kind {
     ) -> Result<Kind, String> {
         Ok(match kind {
             "integer" if matches!(bits, 8 | 16 | 24 | 32 | 64) => Kind::Integer { bits, unsigned },
-            "year" => Kind::Integer {
-                bits: 16,
-                unsigned: true,
-            },
+            "year" => Kind::Year,
             "float" => Kind::Float,
             "double" => Kind::Double,
             // 76 digits is the most an Arrow decimal holds; MySQL stops at 65.
@@ -150,6 +148,7 @@ impl Kind {
                 (_, false) => DataType::Int64,
                 (_, true) => DataType::UInt64,
             },
+            Kind::Year => DataType::UInt16,
             Kind::Float => DataType::Float32,
             Kind::Double => DataType::Float64,
             Kind::Decimal {
@@ -175,6 +174,7 @@ impl Kind {
                     if unsigned { "unsigned " } else { "" }
                 )
             }
+            Kind::Year => "a year".to_string(),
             Kind::Float => "a float".to_string(),
             Kind::Double => "a double".to_string(),
             Kind::Decimal {
@@ -214,6 +214,8 @@ pub struct Column {
 /// column of one kind.
 pub struct Encoder {
     values: Values,
+    /// The column is a TIMESTAMP, which holds fewer times than a DATETIME.
+    timestamp: bool,
 }
 
 enum Values {
@@ -249,6 +251,8 @@ enum Values {
     },
     /// Dates given as text.
     DateText(LargeStringArray),
+    /// Times of a TIME column given as text.
+    DurationText(LargeStringArray),
     /// Dates and times given as text, with or without an offset from UTC.
     MicrosText(LargeStringArray),
     Bytes(LargeBinaryArray),
@@ -268,6 +272,7 @@ impl Encoder {
         if from == &DataType::Null {
             return Ok(Encoder {
                 values: Values::Absent,
+                timestamp: false,
             });
         }
         let refused = || {
@@ -289,22 +294,26 @@ impl Encoder {
         let text = || -> Result<LargeStringArray, String> {
             Ok(cast(&DataType::LargeUtf8)?.as_string().clone())
         };
-        let integer = |bits: u8, unsigned: bool| -> Result<Values, String> {
-            let (min, max) = Kind::range(bits, unsigned);
+        let whole = |min: i64, max: u64| -> Result<Values, String> {
             Ok(if from.is_floating() {
                 let values = cast(&DataType::Float64)?.as_primitive().clone();
                 Values::Whole { values, min, max }
             } else if !from.is_integer() && from != &DataType::Boolean {
                 return Err(refused());
-            } else if unsigned && bits == 64 {
+            } else if max == u64::MAX {
                 Values::UInt(cast(&DataType::UInt64)?.as_primitive().clone())
             } else {
                 let values = cast(&DataType::Int64)?.as_primitive().clone();
                 Values::Int { values, min, max }
             })
         };
+        let integer = |bits: u8, unsigned: bool| {
+            let (min, max) = Kind::range(bits, unsigned);
+            whole(min, max)
+        };
         let values = match &column.kind {
             Kind::Integer { bits, unsigned } => integer(*bits, *unsigned)?,
+            Kind::Year => whole(1901, 2155)?,
             Kind::Boolean if from == &DataType::Boolean => Values::Bool(array.as_boolean().clone()),
             Kind::Boolean => integer(8, false)?,
             Kind::Float if from.is_numeric() => {
@@ -370,7 +379,7 @@ impl Encoder {
                 Values::TimeOfDay(micros.as_primitive().clone())
             }
             Kind::Date if is_text(from) => Values::DateText(text()?),
-            Kind::Time if is_text(from) => Values::Text(text()?),
+            Kind::Time if is_text(from) => Values::DurationText(text()?),
             Kind::Bit | Kind::Other => {
                 return Err(format!(
                     "column '{}' is {}, which the REST server cannot write",
@@ -380,7 +389,10 @@ impl Encoder {
             }
             _ => return Err(refused()),
         };
-        Ok(Encoder { values })
+        Ok(Encoder {
+            values,
+            timestamp: column.kind == Kind::Timestamp,
+        })
     }
 
     pub fn is_null(&self, row: usize) -> bool {
@@ -392,9 +404,10 @@ impl Encoder {
             Values::Float(values) => values.is_null(row),
             Values::Double(values) => values.is_null(row),
             Values::Decimal { values, .. } | Values::Ascii { values, .. } => values.is_null(row),
-            Values::Text(values) | Values::DateText(values) | Values::MicrosText(values) => {
-                values.is_null(row)
-            }
+            Values::Text(values)
+            | Values::DateText(values)
+            | Values::DurationText(values)
+            | Values::MicrosText(values) => values.is_null(row),
             Values::Bytes(values) => values.is_null(row),
             Values::Date(values) => values.is_null(row),
             Values::Micros(values) | Values::TimeOfDay(values) => values.is_null(row),
@@ -472,6 +485,16 @@ impl Encoder {
                 }
                 json_string(text, out);
             }
+            Values::DurationText(values) => {
+                let text = values.value(row);
+                if !is_duration(text) {
+                    return Err(format!(
+                        "{text:?} is not a time as HH:MM[:SS[.ffffff]] from -838:59:59 to \
+                         838:59:59"
+                    ));
+                }
+                json_string(text, out);
+            }
             Values::MicrosText(values) => {
                 let text = values.value(row);
                 let micros = parse_given_time(text).ok_or_else(|| {
@@ -480,7 +503,7 @@ impl Encoder {
                          an optional offset from UTC"
                     )
                 })?;
-                write_time(micros, out)?;
+                write_time(micros, self.timestamp, out)?;
             }
             Values::Bytes(values) => {
                 out.push(b'"');
@@ -499,7 +522,7 @@ impl Encoder {
                     date.day()
                 );
             }
-            Values::Micros(values) => write_time(values.value(row), out)?,
+            Values::Micros(values) => write_time(values.value(row), self.timestamp, out)?,
             Values::TimeOfDay(values) => {
                 let micros = values.value(row);
                 let seconds = micros / 1_000_000;
@@ -519,9 +542,16 @@ impl Encoder {
 }
 
 /// Appends the time `micros` microseconds after 1970-01-01 00:00:00 as the server reads one.
-fn write_time(micros: i64, out: &mut Vec<u8>) -> Result<(), String> {
+fn write_time(micros: i64, timestamp: bool, out: &mut Vec<u8>) -> Result<(), String> {
     let time =
         time_of(micros).ok_or_else(|| format!("{micros} microseconds from 1970 is no time"))?;
+    let seconds = micros.div_euclid(1_000_000);
+    if timestamp && !(1..=i64::from(i32::MAX)).contains(&seconds) {
+        return Err(format!(
+            "{time} is outside 1970-01-01 00:00:01 to 2038-01-19 03:14:07 UTC, the times a \
+             TIMESTAMP holds"
+        ));
+    }
     let _ = write!(
         out,
         "\"{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}\"",
@@ -534,6 +564,42 @@ fn write_time(micros: i64, out: &mut Vec<u8>) -> Result<(), String> {
         time.nanosecond() / 1000
     );
     Ok(())
+}
+
+/// Whether the text is `[-]H:MM[:SS[.ffffff]]` with at most 838:59:59, the times a TIME column
+/// holds. The server's own reading takes text of many other forms, not always for the time a
+/// reader would.
+fn is_duration(text: &str) -> bool {
+    let clock = text.strip_prefix('-').unwrap_or(text);
+    let (clock, fraction) = match clock.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (clock, None),
+    };
+    let parts: Vec<&[u8]> = clock.split(':').map(str::as_bytes).collect();
+    let (hours, minutes, seconds) = match (parts.as_slice(), fraction) {
+        ([hours, minutes], None) => (*hours, *minutes, &b"00"[..]),
+        ([hours, minutes, seconds], _) => (*hours, *minutes, *seconds),
+        _ => return false,
+    };
+    if !(1..=3).contains(&hours.len()) || minutes.len() != 2 || seconds.len() != 2 {
+        return false;
+    }
+    let (Some(hours), Some(minutes), Some(seconds)) =
+        (digits(hours), digits(minutes), digits(seconds))
+    else {
+        return false;
+    };
+    let fraction = fraction.map_or(&b"0"[..], str::as_bytes);
+    if minutes > 59 || seconds > 59 || fraction.is_empty() {
+        return false;
+    }
+    if !fraction.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let whole = fraction.iter().all(|digit| *digit == b'0');
+    let total = hours * 3600 + minutes * 60 + seconds;
+    let most = 838 * 3600 + 59 * 60 + 59;
+    total < most || (total == most && whole)
 }
 
 /// A number given as text, as the digits of a DECIMAL column of `precision` and `scale`:
@@ -724,7 +790,7 @@ pub fn decode(kind: Option<&Kind>, value: Value) -> Result<Cell, String> {
         });
     };
     let cell = match (kind, &value) {
-        (Kind::Integer { .. }, Value::Number(number)) => integer(number),
+        (Kind::Integer { .. } | Kind::Year, Value::Number(number)) => integer(number),
         (Kind::Boolean, Value::Number(number)) => match integer(number) {
             Some(Cell::Int(0)) => Some(Cell::Bool(false)),
             Some(_) => Some(Cell::Bool(true)),
@@ -968,7 +1034,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for Fields<'a> {
 fn cell(kind: Option<&Kind>, text: &str) -> Option<Cell> {
     let quick = match kind {
         _ if text == "null" => Some(Cell::Null),
-        Some(Kind::Integer { .. }) => text.parse().ok().map(Cell::Int),
+        Some(Kind::Integer { .. } | Kind::Year) => text.parse().ok().map(Cell::Int),
         // JSON has no other text that starts like a number, such as "inf" and "nan".
         Some(Kind::Double) if text.starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {
             text.parse().ok().map(Cell::Float)
@@ -1654,6 +1720,59 @@ mod tests {
         assert_eq!(one(Kind::Datetime, text), "\"2026-01-02 03:04:05.000000\"");
         let time: ArrayRef = Arc::new(Time64MicrosecondArray::from(vec![3_723_000_004]));
         assert_eq!(one(Kind::Time, time), "\"01:02:03.000004\"");
+        for text in [
+            "838:59:59",
+            "-838:59:59.000",
+            "838:59:58.999999",
+            "0:00",
+            "10:11:12.5",
+        ] {
+            let time: ArrayRef = Arc::new(StringArray::from(vec![text]));
+            assert_eq!(one(Kind::Time, time), format!("{text:?}"));
+        }
+        for text in [
+            "839:00:00",
+            "-839:00:00",
+            "838:59:59.1",
+            "1000:00:00",
+            "10:60:00",
+            "10:00:60",
+            "101112",
+            "1 10:00:00",
+            "10:00:00 ",
+            "10:00:00.",
+            "10:0:0",
+            "",
+        ] {
+            let time: ArrayRef = Arc::new(StringArray::from(vec![text]));
+            assert!(
+                refused(Kind::Time, time).contains("is not a time"),
+                "{text}"
+            );
+        }
+        let edges = [1, i64::from(i32::MAX)];
+        let seen: ArrayRef = Arc::new(TimestampSecondArray::from(edges.to_vec()));
+        assert_eq!(
+            written(Kind::Timestamp, seen),
+            [
+                Some("\"1970-01-01 00:00:01.000000\"".to_string()),
+                Some("\"2038-01-19 03:14:07.000000\"".to_string())
+            ]
+        );
+        for seconds in [0, -1, edges[1] + 1] {
+            let seen: ArrayRef = Arc::new(TimestampSecondArray::from(vec![seconds]));
+            assert!(refused(Kind::Timestamp, seen.clone()).contains("is outside"));
+            one(Kind::Datetime, seen);
+        }
+        let years: ArrayRef = Arc::new(Int64Array::from(vec![1901, 2155]));
+        assert_eq!(
+            written(Kind::Year, years),
+            [Some("1901".to_string()), Some("2155".to_string())]
+        );
+        for year in [0, 1900, 2156] {
+            let years: ArrayRef = Arc::new(Int64Array::from(vec![year]));
+            assert!(refused(Kind::Year, years).contains("is outside 1901 to 2155"));
+        }
         let far: ArrayRef = Arc::new(TimestampSecondArray::from(vec![i64::MAX]));
         assert!(refused(Kind::Datetime, far).contains("is no time"));
         let number: ArrayRef = Arc::new(Int64Array::from(vec![1]));
@@ -2053,10 +2172,7 @@ mod tests {
             Kind::new("integer", 24, true, 0, 0, "").unwrap(),
             integer_kind(24, true)
         );
-        assert_eq!(
-            Kind::new("year", 0, false, 0, 0, "").unwrap(),
-            integer_kind(16, true)
-        );
+        assert_eq!(Kind::new("year", 0, false, 0, 0, "").unwrap(), Kind::Year);
         assert_eq!(
             Kind::new("decimal", 0, false, 65, 30, "")
                 .unwrap()

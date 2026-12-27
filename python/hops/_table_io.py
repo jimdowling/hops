@@ -359,26 +359,30 @@ def _each(batches: list[pa.RecordBatch], send: Callable[[pa.RecordBatch], int]) 
     return sent
 
 
+def nullable_integers() -> dict[pa.DataType, Any]:
+    """The pandas type for each Arrow integer type. pandas' own integer columns have no
+    place for a missing value and become floats beside one, which do not hold every 64-bit
+    integer."""
+    import pandas
+
+    return {
+        pa.int8(): pandas.Int8Dtype(),
+        pa.int16(): pandas.Int16Dtype(),
+        pa.int32(): pandas.Int32Dtype(),
+        pa.int64(): pandas.Int64Dtype(),
+        pa.uint8(): pandas.UInt8Dtype(),
+        pa.uint16(): pandas.UInt16Dtype(),
+        pa.uint32(): pandas.UInt32Dtype(),
+        pa.uint64(): pandas.UInt64Dtype(),
+    }
+
+
 def _returned(batches: list[pa.RecordBatch], return_type: str) -> Any:
     table = pa.Table.from_batches(batches)
     if return_type == "arrow":
         return table
     if return_type == "pandas":
-        import pandas
-
-        # pandas' own integer columns have no place for a missing value and become floats
-        # beside one, which do not hold every 64-bit integer.
-        nullable = {
-            pa.int8(): pandas.Int8Dtype(),
-            pa.int16(): pandas.Int16Dtype(),
-            pa.int32(): pandas.Int32Dtype(),
-            pa.int64(): pandas.Int64Dtype(),
-            pa.uint8(): pandas.UInt8Dtype(),
-            pa.uint16(): pandas.UInt16Dtype(),
-            pa.uint32(): pandas.UInt32Dtype(),
-            pa.uint64(): pandas.UInt64Dtype(),
-        }
-        return table.to_pandas(types_mapper=nullable.get)
+        return table.to_pandas(types_mapper=nullable_integers().get)
     import polars
 
     return polars.from_arrow(table)

@@ -71,7 +71,7 @@ Hopsworks serves a view through the REST server's feature store calls, which rea
 - **Services of Hopsworks.** Tags, keywords, alerts, monitoring, scheduled statistics, feature logging, models, deployments and provenance raise `NotSupportedError`, as do spines and lookbacks.
 - **`create_training_data` and the like** write the files before they return, and give None where Hopsworks gives a job. They write one Parquet, CSV or TSV file for each split. `coalesce`, `write_options` and `read_options` have no effect, and `storage_connector` and `data_source` are refused: `location` is a directory or a URI of pyarrow.
 - **A version in memory is read again at its snapshots,** those of the first read of every table. When one has expired the getter raises `SnapshotError`.
-- **The number of a deleted version** is not given to another one, so that a version always means the same statistics.
+- **The number of a deleted version** is not given to another one, so that a version always means the same statistics. A saved view keeps the last number given out. One that was saved serving a version deleted since has no statistics until `init_serving` chooses another.
 - **A random split without a seed** is given one, which the version records, so that it can be read again.
 - **Sizes with a start or an end time only** split the rows between the two times at random. Hopsworks makes two time ranges that overlap.
 - **`transformation_context` is not recorded** with a version. A getter for a version in memory needs the same one for the same values.
@@ -79,7 +79,7 @@ Hopsworks serves a view through the REST server's feature store calls, which rea
 - **Statistics set by hand** with `view.statistics` or `fit_statistics` are used by every read, of training data too, until `init_serving` chooses a version. `init_batch_scoring` chooses for batch data alone.
 - **`get_training_dataset_statistics`** computes the statistics after transformation when it is called. Those before transformation are of the features whose statistics a function reads.
 - **Names of keys and event times** that the query does not select are `<database>_<table>_<column>`, where Hopsworks has `<feature store>_<group>_<version>_<column>`.
-- **`dataframe_type="python"`** gives None for a missing value, and `"numpy"` an array of objects when a bigint beyond 2^53 stands beside a float. Hopsworks gives NaN and a rounded number.
+- **`dataframe_type="python"`** gives None for a missing value, and `"numpy"` an array of objects when a bigint beyond 2^53 stands beside a float or a missing value. In a pandas DataFrame such a column with a missing value has the type `Int64`. Hopsworks gives NaN and a rounded number.
 - **`dataframe_type="arrow"`** gives pyarrow Tables. There is no Spark.
 
 ## Offline
@@ -104,7 +104,7 @@ Hopsworks serves a view through the REST server's feature store calls, which rea
 - **The windowed timeline** computes its buckets in floating point, as Hopsworks prints them. That is exact for event times within 2^53 microseconds of the epoch, the years 1684 to 2255.
 - **The window of an aggregate** in a point-in-time read holds the events from the label's time minus the window up to the label's time, both ends included, as in Hopsworks.
 - **A time-to-live** is the table's `ttl_seconds` on its `ttl_column`. lakeSync by default does not copy the deletes of expired rows, so the offline table still holds them. In a point-in-time read a row of a collected or aggregated table counts for a root row at time t when its event time is in (t - ttl, t], as in Hopsworks. A time-to-live on a column other than the event time is refused there: a Hopsworks feature group expires by its event time only.
-- **A collect or an aggregate that is not point-in-time** over a table with a time-to-live leaves out the rows whose time-to-live column is at or before the time of the read minus the time-to-live, in every read. Hopsworks adds this bound to the stored query of a feature view only, and on the event time.
+- **A collect or an aggregate that is not point-in-time** over a table with a time-to-live leaves out the rows whose time-to-live column is at or before the time of the read minus the time-to-live, in every read. A row whose time-to-live column is NULL never expires in RonDB and is kept. Hopsworks adds this bound to the stored query of a feature view only, and on the event time.
 - **A plain table with a time-to-live** is read whole offline, as in Hopsworks. The bound applies to collected and aggregated tables.
 - **The start time of a read** whose root is collected or aggregated in a point-in-time query selects the root's rows after their windows are computed, so the first rows keep the events before it, as in Hopsworks. The end time filters the root's rows before they are collected or aggregated.
 

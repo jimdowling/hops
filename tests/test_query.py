@@ -390,6 +390,14 @@ class TestCollect:
         with pytest.raises(TypeError):
             fg1.select_all().collect(n)
 
+    def test_the_order_of_aggregates_survives_sorted_keys(self):
+        query = fg1.select_all().aggregate({"label": ["max"], "*": ["count"], "id": ["sum"]})
+        document = json.loads(json.dumps(query.to_dict(), sort_keys=True))
+
+        assert list(Query.from_dict(document)._aggregate) == list(query._aggregate)
+        del document["aggregateOrder"]
+        assert set(Query.from_dict(document)._aggregate) == set(query._aggregate)
+
     def test_collect_to_dict(self):
         d = fg1.select_all().collect(100).to_dict()
 

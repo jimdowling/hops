@@ -453,3 +453,12 @@ class TestHopsworksArguments:
             fv.init_serving(feature_logger=object())
         with pytest.raises(TypeError, match="no_such"):
             fv.init_serving(no_such=1)
+
+    def test_large_integers_stay_exact_beside_a_missing_one(self):
+        rows = [{"id": 2**53 + 1, "n": 1}, {"id": None, "n": None}]
+        frame = _vectors(rows, ["id", "n"], "pandas", batch=True)
+
+        assert frame["id"].tolist() == [2**53 + 1, pd.NA]
+        assert frame["n"].dtype == float
+        rows[0]["id"] = 2**64 - 1
+        assert _vectors(rows, ["id"], "pandas", batch=True)["id"][0] == 2**64 - 1

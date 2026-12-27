@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from hops import errors, training_dataset, validate
+from hops._table_io import nullable_integers
 from hops._unsupported import refuse, reject_unknown
 from hops.filter import Filter, Logic
 from hops.registry import check_name
@@ -1226,10 +1227,17 @@ def _convert(table: pa.Table, dataframe_type: str) -> Any:
         return _cells(table)
     frame = table.to_pandas()
     if dataframe_type != "numpy":
+        # A column of integers with a missing value is a column of doubles in pandas.
+        for name, column in zip(table.column_names, table.columns):
+            if column.null_count and _beyond_double(table.select([name])):
+                frame[name] = column.to_pandas(types_mapper=nullable_integers().get)
         return frame
     array = frame.values
-    if array.dtype.kind == "f" and _beyond_double(table):
-        array = frame.astype(object).values
+    if array.dtype.kind in "fO" and _beyond_double(table):
+        import numpy
+
+        # A copy, since pandas can give out an array that is not to be written to.
+        array = numpy.array(frame.astype(object).values)
         for at, column in enumerate(table.columns):
             if pa.types.is_integer(column.type):
                 array[:, at] = column.to_pylist()

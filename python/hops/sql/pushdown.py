@@ -218,7 +218,11 @@ def _expiry_bound(ctx: Context, node: ResolvedNode) -> str | None:
             f"the time-to-live of table {node.table.name} is on column '{name}' of type "
             f"{column.type}, which an offline read cannot bound"
         )
-    return f"{ctx.column(column)} > {ctx.dialect.literal(bound, column.type)}"
+    kept = f"{ctx.column(column)} > {ctx.dialect.literal(bound, column.type)}"
+    if node.table.schema.column(name).nullable:
+        # RonDB never expires a row without a time.
+        return f"({ctx.column(column)} IS NULL OR {kept})"
+    return kept
 
 
 def _inside_filter(ctx: Context, node: ResolvedNode, followed: bool) -> str | None:

@@ -408,6 +408,9 @@ class Query:
             "collectOrderBy": self._collect_order_by,
             "collectAscending": self._collect_ascending,
             "aggregate": self._aggregate,
+            # The outputs stand in this order in a vector, and a program that sorts the keys
+            # of a JSON object must not change it.
+            "aggregateOrder": None if self._aggregate is None else list(self._aggregate),
             "aggregateWindow": self._aggregate_window,
         }
 
@@ -459,7 +462,12 @@ class Query:
                 ascending=bool(value.get("collectAscending")),
             )
         if value.get("aggregate"):
-            query.aggregate(value["aggregate"], window=value.get("aggregateWindow"))
+            aggregate = value["aggregate"]
+            # An older document has the order of the object only.
+            order = value.get("aggregateOrder") or list(aggregate)
+            query.aggregate(
+                {key: aggregate[key] for key in order}, window=value.get("aggregateWindow")
+            )
         return query
 
     def __repr__(self) -> str:

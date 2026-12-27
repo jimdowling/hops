@@ -277,6 +277,11 @@ def ring(db):
     assert sorted(row["n"] for row in kept) == [2, 3, 4], kept
     assert {row["payload"] for row in kept} == {"e2", "e3", "e4"}
     assert events.get({"user_id": 43, "ring_idx": 1}, columns=["payload"]) == {"payload": "other"}
+    # A column that an append leaves out gets its default in a slot that held a value.
+    assert events.append([{"user_id": 44, "payload": f"e{i}", "n": i} for i in range(3)]) == 3
+    assert events.append([{"user_id": 44, "payload": f"new{i}"} for i in range(3)]) == 3
+    refilled = events.get_many([{"user_id": 44, "ring_idx": slot} for slot in (1, 2, 3)])
+    assert [row["n"] for row in refilled] == [None] * 3, refilled
     whole = events.get({"user_id": 42, "ring_idx": 1})
     assert set(whole) == {"user_id", "ring_idx", "ring_meta", "payload", "n"}
     assert whole["ring_meta"] is None or isinstance(whole["ring_meta"], bytes)

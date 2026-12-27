@@ -531,6 +531,11 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
             if self._datasets.setdefault(version, taken) is taken:
                 return version
 
+    def _last_training_dataset_version(self) -> int:
+        if self._registry is not None:
+            return self._registry.last_training_dataset(self._name, self._version)
+        return max(list(self._datasets), default=0)
+
     def _keep_training_dataset(self, dataset: TrainingDataset) -> None:
         if self._registry is None:
             self._datasets[dataset.version] = dataset
@@ -610,6 +615,8 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         return {
             **self._document(),
             "trainingDatasets": [dataset.to_dict() for dataset in self.get_training_datasets()],
+            # Counts the deleted versions too, whose numbers are not used again.
+            "lastTrainingDatasetVersion": self._last_training_dataset_version(),
         }
 
     def _document(self) -> dict[str, Any]:
@@ -674,6 +681,14 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         if version in view._datasets:
             view._serving_functions, view._serving_version = view._functions_of(version, "")
             view._batch_functions, view._batch_version = view._serving_functions, version
+        elif version is not None:
+            # The version was deleted, and its statistics with it. Functions that need them
+            # raise; with those of another version they would return other values.
+            view._serving_functions = view._batch_functions = view._transformations
+            view._serving_version = view._batch_version = version
+        last = value.get("lastTrainingDatasetVersion") or 0
+        if last > max(view._datasets, default=0):
+            view._datasets[last] = TrainingDataset(view._name, last)
         return view
 
     def save(self, path: str | os.PathLike[str]) -> None:

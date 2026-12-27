@@ -1502,9 +1502,11 @@ class TestRefused:
         # A query that is not point-in-time bounds the column of the time-to-live.
         users = TestTimeToLiveWithoutPointInTime.users
         query = users.select(["user_id"]).join(other.select(["amount"]).collect(2), on=["user_id"])
-        assert "WHERE `fg0`.`created` > TIMESTAMP '2025-12-31 23:00:00.000'" in generate(
-            resolve(query), "spark", HOPSWORKS, now=T0
-        )
+        # RonDB keeps a row whose time is NULL.
+        assert (
+            "WHERE (`fg0`.`created` IS NULL OR "
+            "`fg0`.`created` > TIMESTAMP '2025-12-31 23:00:00.000')"
+        ) in generate(resolve(query), "spark", HOPSWORKS, now=T0)
 
     def test_a_time_to_live_counted_from_an_event_time_that_is_no_time(self):
         by_day = table(
