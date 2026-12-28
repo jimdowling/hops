@@ -1,15 +1,15 @@
 # Feature store benchmark: RonDB and Databricks Lakebase
 
-Online feature store requests, measured on RonDB through the `hops` library and on Databricks Lakebase (Postgres 17) through `psycopg`. Run on 2026-12-26. Every measured level is a line of JSON in `results/`; `report.py` prints the tables below from them.
+Online feature store requests, measured on RonDB through the `hops` library and on Databricks Lakebase (Postgres 17) through `psycopg`. Run on 2026-12-26. Every measured level is a line of JSON in `results/`; `report.py` prints them as a table.
 
 ## Summary
 
 **Same price ($3.92 per hour for RonDB, $4.42 for Lakebase; AWS on-demand and Databricks list prices).** Two copies of the data on RonDB, one on Lakebase.
 
-- RonDB has the higher peak throughput in 28 of 30 workloads: 2.7 times for single vectors, 1.9 to 3.9 times for aggregates over up to 250 rows, 1.3 to 1.6 times for batches of whole rows. Lakebase is 5 to 7 percent ahead in the other two.
-- At 128 clients RonDB has the lower p99 in 26 of 30 workloads. A single vector takes 1.2 ms, against 7.7 ms. At 256 clients it has the lower p99 in 20 of 30, at 512 clients in 16 of the 27 measured on both.
+- The workloads are 28 different ones. RonDB has the higher peak throughput in 26: 2.7 times for single vectors, 1.9 to 3.9 times for aggregates over up to 250 rows, 1.3 to 1.6 times for batches of whole rows. Lakebase is 5 to 7 percent ahead in the other two.
+- At 128 clients RonDB has the lower p99 in 24 of 28 workloads. A single vector takes 1.2 ms, against 7.7 ms. At 256 clients it has the lower p99 in 18 of 28, at 512 clients in 14 of the 25 measured on both. With each system at its own peak, RonDB has it in 10 of 28.
 - Lakebase has the lower p99 at 128 clients for aggregates over 1,000 and 10,000 rows, and for those with a filter that half of the rows pass.
-- RonDB gets there with 98 vCPUs, which cost less each, against 16. The comparison is of the price, not of equal hardware.
+- RonDB uses 98 vCPUs, Lakebase about 16. Per vCPU RonDB reaches 15 to 64 percent of the peak throughput of Lakebase, per dollar 1.1 to 4.4 times. These results do not show which is faster on equal hardware.
 
 ## Workloads
 
@@ -18,7 +18,7 @@ Online feature store requests, measured on RonDB through the `hops` library and 
 | Workload | Request |
 |---|---|
 | `vector` | The 64 features of one customer |
-| `batch` | The 64 features of `b` customers in one request |
+| `batch` | The 64 features of `b` customers in one call. `hops` sends at most 256 rows per HTTP request, so `b=500` is two requests, one after the other |
 | `projection` | `c` of the 64 features of `b` customers |
 | `latest` | The newest `n` events of a customer |
 | `aggregate` | Count, sum, minimum, maximum and average over the newest `n` events of a customer |
@@ -51,13 +51,13 @@ The nearest RonDB setup below the list price of a Lakebase compute of 64 CU, bot
 | Clients | Six c8g.4xlarge | The same six |
 
 - The prices are on-demand list prices of the region on the day of the run. They leave out storage, network traffic and the clients. The price of Lakebase includes its machines. Promotions and reservations are left out on both sides.
-- The setup spends its money on more and cheaper vCPUs. The comparison is of the price and says nothing about the throughput per CPU.
-- The documentation of Lakebase gives 2 GB of memory per capacity unit and no CPU count. CPU-bound queries stopped scaling at 4, 8 and 16 connections with 16, 32 and 64 CU, so a unit is 0.25 vCPU.
+- The setup spends its money on more and cheaper vCPUs: 6 times as many as Lakebase. The 98 include the REST servers, the management server and MySQL.
+- The documentation of Lakebase gives 2 GB of memory per capacity unit and no CPU count. CPU-bound queries stopped scaling at 4, 8 and 16 connections with 16, 32 and 64 CU, so a unit is taken as 0.25 vCPU. The 16 vCPUs of Lakebase, and every figure per vCPU, rest on this estimate.
 - 1,000,000 customers and 20,000,000 events. `events` has 4 partitions by `customer_id`. All of it was in memory on both systems.
 - 3 seconds of warm-up and 10 measured seconds per level, with 8, 32, 128, 256, 512, 1,024 and 2,048 clients. A workload stops when more clients no longer raise its rate. No request failed.
 - A `SELECT 1` on Lakebase took 1.8 ms (median) from the zone of the clients, the lowest of the zones tried.
 
-p99 in ms and, in brackets, requests per second:
+p99 in ms and, in brackets, requests per second. `projection c=64` sends the same requests as `vector` (`b=1`) and `batch b=100` (`b=100`). It is a second measurement of them and is left out of the counts in the summary.
 
 | Workload | RonDB, 128 clients | Lakebase, 128 clients | RonDB peak requests/s | Lakebase peak requests/s | Ratio of the peaks | RonDB peak with a fifth REST server |
 |---|---|---|---|---|---|---|
@@ -95,9 +95,9 @@ p99 in ms and, in brackets, requests per second:
 - **Key reads, newest events and aggregates over up to 250 rows:** RonDB has 1.9 to 3.9 times the peak for single vectors, aggregates and the newest 50 and 100 events, and 1.5 times for the newest 250. At 128 clients its p99 is 1.1 to 2.6 ms, against 6.1 to 8.4 ms.
 - **Aggregates over 500 and 1,000 rows:** 1.4 and 1.1 times the peak. Over 1,000 rows Lakebase has the lower p99 at 128 clients, 7.9 against 9.2 ms.
 - **10,000 rows per request:** RonDB has 1.3 to 1.8 times the peak. Lakebase has the lower p99 at 128 clients when all or half of the rows count, 85 against 151 ms without a filter. RonDB has it when 1 or 10 percent do.
-- **Batches of whole rows:** 1.3 to 1.6 times the peak and a lower p99. The clients used 85 to 92 percent of their CPUs there, so the servers were not at their limit.
+- **Batches of whole rows:** 1.3 to 1.6 times the peak. RonDB has the lower p99 from 32 to 512 clients at every level measured on both. At 8 clients Lakebase has it for 250 and 500 rows, 9.5 against 11.8 ms and 15.2 against 23.3 ms. At its peak RonDB has a p99 of 47 ms for 100 rows and 541 ms for 500, Lakebase 34 and 129 ms, with fewer clients. The clients used 85 to 92 percent of their CPUs there, so the servers were not at their limit.
 - **Lakebase is ahead** in peak throughput for the newest 500 events and for batches of 100 rows with 4 columns, by 7 and 5 percent.
-- **The peaks have different latencies.** At its peak of 135,554 vectors/s Lakebase had a p99 of 73 ms, at 87,186/s one of 7.8 ms. RonDB had 3.4 ms at 362,651/s. `report.py` prints every level.
+- **The peaks have different latencies.** At its peak of 135,554 vectors/s Lakebase had a p99 of 73 ms, at 87,186/s one of 7.8 ms. RonDB had 3.4 ms at 362,651/s. For aggregates over 100 rows or more it is the other way round: over 10,000 rows RonDB had 795 ms at its peak, Lakebase 85 ms. `report.py` prints every level.
 - **A fifth REST server** ($4.56 per hour, 114 vCPUs) raises the peaks of the newest events by up to 10 percent and that of aggregates over 50 rows by 21 percent. Elsewhere the difference is within the variation between runs: large aggregates are limited by the data nodes, vectors by the clients.
 
 ```bash
@@ -147,25 +147,33 @@ Each data node has a machine with 16 vCPUs to itself, in the AWS setup with five
 | aggregate n=1000 | 256 | 12.6 (55,098) | 11.4 (53,298) | 13.2 (54,197) | 36.4 (44,358) |
 | aggregate n=10000 | 128 | 113.7 (5,188) | 61.7 (5,548) | 83.2 (5,724) | 110.5 (5,126) |
 
-The first three are within a few percent of each other in throughput. Combined threads, which receive, coordinate and read, are 9 to 19 percent slower in batches and in aggregates over 1,000 rows. The automatic configuration is the one to use.
+The first three are within 4 percent of the automatic configuration in throughput, except for aggregates over 10,000 rows. There two send threads are 6.9 percent faster, and with three receive threads 10.3 percent, with a p99 of 62 and 83 ms against 114 ms. Combined threads, which receive, coordinate and read, are 9 to 19 percent slower in batches and in aggregates over 1,000 rows. The automatic configuration is the one to use, unless aggregates over 10,000 rows are most of the load: then try two send threads. With one run each, the gain is not certain.
+
+```bash
+python report.py --levels 128,256,512 rondb_aws_threads.jsonl
+```
 
 In batches of 100 rows with 4 columns the `ldm`, `tc` and receive threads were executing 80 to 95 percent of the time while the machine used 57 percent of its CPUs. The send thread was at 45 percent. What the threads wait for is not known.
 
 ## Limits of these results
 
 - One run per level on each system. Differences of a few percent are within the variation between runs.
-- The systems have different numbers of CPUs, 98 and 16, and different processors.
-- Lakebase was measured with one compute size and its default settings, which cannot all be changed: shared buffers are about 1 GB at every size.
+- The systems have different numbers of CPUs, 98 and about 16, and different processors.
+- Lakebase was measured with one compute size and its default server settings, which cannot all be changed: shared buffers are about 1 GB at every size. The benchmark sets `plan_cache_mode = force_generic_plan` in its sessions.
 - `hops` is measured with its default settings. It is a client over HTTP with JSON replies, `psycopg` one with a binary protocol.
 
 ## Running it
 
 ```bash
+READS=vector,batch,projection,latest,aggregate,filter_aggregate,filter_latest
+
 python load_rondb.py ddl --one-partition | mysql && python load_rondb.py load
-python driver.py --system rondb --out results/rondb.jsonl
+python driver.py --system rondb --workloads $READS --out results/rondb.jsonl
 
 python load_lakebase.py ddl | psql && python load_lakebase.py load && python load_lakebase.py prewarm
-python driver.py --system lakebase --out results/lakebase.jsonl
+python driver.py --system lakebase --workloads $READS --out results/lakebase.jsonl
 ```
 
-The servers and logins come from environment variables, which the docstrings of `backend_rondb.py` and `backend_lakebase.py` name. `fleet.py` runs a level from several machines, `python driver.py --system fake` tries the driver without a server.
+Without `--workloads` the driver also runs `insert`, which writes to the table that `FSBENCH_RONDB_INGEST` names (`fsbench_write.events` if unset). The loader does not create that table.
+
+The servers and logins come from environment variables, which the docstrings of `backend_rondb.py` and `backend_lakebase.py` name. `fleet.py` runs a level from several machines, and takes `--workloads` too. `python driver.py --system fake` tries the driver without a server.

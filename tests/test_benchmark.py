@@ -20,6 +20,7 @@ import backend
 import backend_rondb
 import datagen
 import driver
+import report
 
 LINE = {
     "system",
@@ -472,3 +473,62 @@ def test_a_fleet_measures_a_level_as_one(tmp_path):
     assert five["errors"] == 0
     assert five["requests"] > one["requests"] > 0
     assert one["p50_ms"] <= one["p99_ms"] <= one["max_ms"]
+
+
+def report_line(workload, workers, rps=100.0, errors=0, **more):
+    line = {"workload": workload, "params": {}, "workers": workers, "errors": errors}
+    return line | {"rps": rps, "p99_ms": 2.0 if rps else None} | more
+
+
+def write_results(folder, name, *lines):
+    (folder / name).write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+
+@pytest.fixture
+def results(tmp_path, monkeypatch):
+    monkeypatch.setattr(report, "RESULTS", tmp_path)
+    return tmp_path
+
+
+def test_the_report_shows_failed_levels_and_leaves_them_out_of_the_peak(results, capsys):
+    failed = {"params": {}, "workers": 0, "errors": 1, "failed": "ConnectionError"}
+    write_results(
+        results,
+        "one.jsonl",
+        report_line("vector", 1),
+        report_line("vector", 32, rps=900.0, errors=3),
+        report_line("vector", 64, rps=0.0, errors=7),
+        failed | {"workload": "vector", "workers": 128},
+        failed | {"workload": "batch"},
+    )
+    write_results(results, "two.jsonl", report_line("latest", 1, rps=50.0))
+
+    assert report.main(["--levels", "1,32,64", "one.jsonl", "two.jsonl"]) == 0
+
+    assert capsys.readouterr().out.splitlines()[2:] == [
+        "| vector | one | 2.0 (100) | 2.0 (900), 3 errors | failed | 100 |",
+        "| batch | one |  |  |  | failed |",
+        "| latest | two | 2.0 (50) |  |  | 50 |",
+        "",
+        "Levels that failed or had errors:",
+        "",
+        "- vector, one, 32 clients: 3 errors",
+        "- vector, one, 64 clients: 7 errors",
+        "- vector, one, 128 clients: failed: ConnectionError",
+        "- batch, one: failed: ConnectionError",
+    ]
+
+
+def test_the_report_keeps_layouts_apart_and_refuses_a_level_measured_twice(results, capsys):
+    lines = [report_line("vector", 1, layout="a"), report_line("vector", 1, 200.0, layout="b")]
+    write_results(results, "layouts.jsonl", *lines)
+    write_results(results, "twice.jsonl", *lines, lines[0])
+
+    assert report.main(["--levels", "1", "layouts.jsonl"]) == 0
+    assert capsys.readouterr().out.splitlines()[2:] == [
+        "| vector | layouts a | 2.0 (100) | 100 |",
+        "| vector | layouts b | 2.0 (200) | 200 |",
+    ]
+    with pytest.raises(SystemExit):
+        report.main(["twice.jsonl"])
+    assert "twice.jsonl has vector with 1 clients twice" in capsys.readouterr().err
