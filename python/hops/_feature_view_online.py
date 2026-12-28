@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from hops.transformation import Transformations
 
 VECTOR_TYPES = ("list", "pandas", "polars", "numpy")
+VALUE_TYPES = ("list", "numpy")
 HELPER_TYPES = ("pandas", "dict", "polars")
 SCAN_TYPES = ("pandas", "list", "polars")
 
@@ -78,6 +79,10 @@ class FeatureViewOnline:
     def _vector_plan(self, transform: bool = True, on_demand: bool = True) -> serving.ServingPlan:
         """The plan that reads the vector features and what the functions that
         run read besides them."""
+        chosen = self.__dict__.setdefault("_chosen_vector_plans", {})
+        plan = chosen.get((transform, on_demand))
+        if plan is not None:
+            return plan
         read = set(self._vector_names())
         if on_demand:
             read.update(self._transformations.inputs(online=True, transform=transform))
@@ -92,6 +97,7 @@ class FeatureViewOnline:
                 self.labels,
             )
             plans[names] = plan
+        chosen[transform, on_demand] = plan
         return plan
 
     def _helper_plan(self) -> serving.ServingPlan:
@@ -159,6 +165,23 @@ class FeatureViewOnline:
         )
         return rows, functions.columns(plan.features, transform=transform, on_demand=on_demand)
 
+    def _read_values(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+        allow_missing: bool,
+        timeout: float | None,
+        transform: bool,
+        on_demand_features: bool,
+    ) -> list[list[Any]] | None:
+        """The vectors of a read as lists of values, None when the read is one for
+        `_read_vectors`: when a function runs, or the plan reads more than rows of one table."""
+        on_demand = on_demand_features or transform
+        if not entries or self._transformations.runs(transform=transform, on_demand=on_demand):
+            return None
+        return self._vector_plan(transform, on_demand).read_values(
+            self._online_connection(), entries, allow_missing=allow_missing, timeout=timeout
+        )
+
     def get_feature_vector(
         self,
         serving_keys: Mapping[str, Any] | None = None,
@@ -220,6 +243,12 @@ class FeatureViewOnline:
         refuse("get_feature_vector", force_sql_client=force_sql_client, logging_data=logging_data)
         _check(return_type, VECTOR_TYPES)
         given = _alias(serving_keys, entry, "get_feature_vector", optional=bool(passed_features))
+        if return_type in VALUE_TYPES and not passed_features:
+            values = self._read_values(
+                [given], allow_missing, timeout, bool(transform), bool(on_demand_features)
+            )
+            if values is not None:
+                return _returned(values, return_type, batch=False, width=len(values[0]))
         rows, names = self._read_vectors(
             [given or {}],
             [passed_features] if passed_features else None,
@@ -258,9 +287,9 @@ class FeatureViewOnline:
         `request_parameters` is one dict for every entry or a list with one
         for each.
 
-        Tables read by primary key take one request for the whole batch, and
-        an aggregate with an entity key of one column one statement for many
-        entities. A collect is read entity by entity. A transformation
+        Tables read by primary key take one request per `batch_size` rows of
+        the connection, all sent at once, and an aggregate with an entity key
+        of one column one statement for many entities. A collect is read entity by entity. A transformation
         function in arrow mode is called once with all vectors, one in python
         mode once for each, and one in pandas mode once for each with Series
         of one value, as in Hopsworks.
@@ -275,6 +304,12 @@ class FeatureViewOnline:
                 f"passed_features has one dict for each entry: {len(passed)} were given for "
                 f"{len(entries)} entries"
             )
+        if return_type in VALUE_TYPES and not passed:
+            values = self._read_values(
+                entries, allow_missing, timeout, bool(transform), bool(on_demand_features)
+            )
+            if values is not None:
+                return _returned(values, return_type, batch=True, width=len(values[0]))
         rows, names = self._read_vectors(
             entries,
             passed,
@@ -685,6 +720,12 @@ def _vectors(
         values = [[*map(row.__getitem__, columns)] for row in rows]
     except KeyError:
         values = [[row.get(name) for name in columns] for row in rows]
+    return _returned(values, return_type, batch, len(columns))
+
+
+def _returned(values: list[list[Any]], return_type: str, batch: bool, width: int) -> Any:
+    """Vectors of `width` values as a list or an array. Without `batch` there is one, returned
+    by itself."""
     if return_type == "list":
         return values if batch else values[0]
     import numpy
@@ -695,7 +736,7 @@ def _vectors(
         # Cell by cell: NumPy would turn numbers beside a string into strings,
         # read a collected feature, a list of dicts, as further dimensions,
         # and refuse lists of different lengths.
-        array = numpy.empty((len(values), len(columns)), dtype=object)
+        array = numpy.empty((len(values), width), dtype=object)
         for at, row in enumerate(values):
             for position, value in enumerate(row):
                 array[at, position] = value

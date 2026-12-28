@@ -5,7 +5,7 @@
 `compile_plan` decides, once per view, which request gives each feature:
 
 - A table whose features are columns is read by primary key. All such tables
-  of a read go into one request.
+  of a read go into one request, or one per `batch_size` rows, sent at once.
 - A collected or aggregated table is read with a RonSQL statement of its own.
 - The tables joined under a joined table are read with RonSQL statements that
   start from the row of that table and follow the joins.
@@ -36,6 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import cached_property
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 
 from hops import errors
@@ -129,6 +130,15 @@ class KeySource:
     type: ColumnType
     entry: str
     follow: str | None = None
+
+    @cached_property
+    def integers(self) -> range:
+        """The integers an integer column holds, none for any other column."""
+        if self.type.kind != "integer" or not self.type.bits:
+            return range(0)
+        if self.type.unsigned:
+            return range(2**self.type.bits)
+        return range(-(2 ** (self.type.bits - 1)), 2 ** (self.type.bits - 1))
 
 
 @dataclass(frozen=True)
@@ -261,13 +271,14 @@ class CollectRead(StatementRead):
     def vector(self, key: Key, rows: list[dict[str, Any]] | None) -> dict[str, Any]:
         vector = {name: key[position] for name, position in self.key_outputs}
         vector[self.feature] = [
-            {name: row.get(name) for name in self.fields} for row in self.ordered(rows or [])
+            row if tuple(row) == self.fields else {name: row.get(name) for name in self.fields}
+            for row in self.ordered(rows or [])
         ]
         return vector
 
     def ordered(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # A RonSQL statement gives its rows in no order.
-        return sorted(rows, key=lambda row: row[self.order_by], reverse=not self.ascending)
+        return sorted(rows, key=itemgetter(self.order_by), reverse=not self.ascending)
 
 
 @dataclass(frozen=True)
@@ -375,6 +386,9 @@ def _key(
                 return None
         else:
             return None
+        if type(value) is int and value in source.integers:
+            key.append(value)
+            continue
         try:
             key.append(_key_value(value, source.type))
         except errors.LiteralError:
@@ -393,7 +407,7 @@ def _given(entry: Any, names: Collection[str]) -> dict[str, Any]:
     has a name which is no serving key. Ported from
     VectorServer._validate_entry of hopsworks-api.
     """
-    if not isinstance(entry, Mapping) or not entry:
+    if not (type(entry) is dict or isinstance(entry, Mapping)) or not entry:
         raise errors.EntryError(
             f"an entry is a dict of serving keys to values; the serving keys are {sorted(names)}"
         )
@@ -404,6 +418,45 @@ def _given(entry: Any, names: Collection[str]) -> dict[str, Any]:
                 f"{sorted(names)}"
             )
     return {name: value for name, value in entry.items() if value is not None}
+
+
+def _missing(names: Sequence[str], at: int, plural: bool) -> errors.MissingFeaturesError:
+    return errors.MissingFeaturesError(
+        f"no row was found for the features {list(names)}"
+        f"{f' of the entry at {at}' if plural else ''}; read with "
+        "allow_missing=True to get them as None"
+    )
+
+
+def _in_requests(
+    items: Sequence[Any], size: int, send: Callable[[Sequence[Any]], list[Any]]
+) -> list[Any]:
+    """What `send` returns for `items`, given to it at most `size` at a time and all at once."""
+    if len(items) <= size:
+        return send(items)
+    parts = [items[start : start + size] for start in range(0, len(items), size)]
+    results = _at_once([lambda part=part: send(part) for part in parts])
+    return [result for part in results for result in part]
+
+
+def _direct(
+    features: Sequence[str], reads: Sequence[Read]
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[int, int], ...]] | None:
+    """For a plan that `ServingPlan.read_values` can read: the columns to read, in the order of
+    the features they are, the names of those features, and the place in a vector of each
+    feature that is a key column with its position in the key. None for another plan."""
+    if len(reads) != 1 or not isinstance(reads[0], PointRead) or not reads[0].columns:
+        return None
+    column_of = dict(reads[0].outputs)
+    position_of = dict(reads[0].key_outputs)
+    names = tuple(name for name in features if name in column_of)
+    columns = tuple(column_of[name] for name in names)
+    if len(set(columns)) < len(columns) or len(names) + len(position_of) != len(features):
+        return None
+    places = tuple(
+        (place, position_of[name]) for place, name in enumerate(features) if name in position_of
+    )
+    return columns, names, places
 
 
 class ServingPlan:
@@ -424,6 +477,55 @@ class ServingPlan:
         self.features = tuple(features)
         self.reads = tuple(reads)
         self._names = frozenset(key.required_serving_key for key in serving_keys)
+        self._direct = _direct(self.features, self.reads)
+
+    def read_values(
+        self,
+        connection: Any,
+        entries: Sequence[Mapping[str, Any]],
+        *,
+        allow_missing: bool = False,
+        timeout: float | None = None,
+    ) -> list[list[Any]] | None:
+        """What `read` returns for a plan of one table read by primary key, with each vector
+        as the list of its values: made as the reply is decoded, without a dict per row.
+
+        None, with nothing sent, for another plan and for entries of which one lacks its key:
+        `read` is for those.
+        """
+        send = getattr(connection, "_read_values", None)
+        if self._direct is None or send is None:
+            return None
+        [read] = self.reads
+        columns, names, key_places = self._direct
+        deadline = _Deadline(timeout)
+        keys = []
+        for entry in entries:
+            key = _key(read.keys, _given(entry, self._names), None)
+            if key is None:
+                return None
+            keys.append(key)
+        distinct = list(dict.fromkeys(keys))
+        vectors = _in_requests(
+            distinct,
+            connection._batch_size,
+            lambda part: deadline.request(
+                lambda left: send(read.table, part, columns, timeout=left)
+            ),
+        )
+        if len(distinct) < len(keys):
+            found = dict(zip(distinct, vectors))
+            # Entries with one key do not share a list.
+            vectors = [row and [*row] for row in map(found.__getitem__, keys)]
+        if None in vectors:
+            if not allow_missing:
+                raise _missing(names, vectors.index(None), len(keys) > 1)
+            vectors = [[None] * len(columns) if row is None else row for row in vectors]
+        if key_places:
+            for vector, key in zip(vectors, keys):
+                for place, position in key_places:
+                    vector.insert(place, key[position])
+        return vectors
 
     def read(
         self,
@@ -570,11 +672,7 @@ class ServingPlan:
         if not allow_missing:
             for at, names in enumerate(missing):
                 if names:
-                    raise errors.MissingFeaturesError(
-                        f"no row was found for the features {names}"
-                        f"{f' of the entry at {at}' if plural else ''}; read with "
-                        "allow_missing=True to get them as None"
-                    )
+                    raise _missing(names, at, plural)
         return vectors
 
     def _fetch(
@@ -610,7 +708,13 @@ class ServingPlan:
                     places.append((index, key))
         calls: list[Callable[[], Any]] = []
         if operations:
-            calls.append(lambda: _read_rows(connection, operations, deadline))
+            calls.append(
+                lambda: _in_requests(
+                    operations,
+                    getattr(connection, "_batch_size", len(operations)),
+                    lambda part: _read_rows(connection, part, deadline),
+                )
+            )
         calls.extend(
             lambda each=each: _run(connection, each[2], each[3], deadline) for each in statements
         )

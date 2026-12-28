@@ -9,23 +9,26 @@
 //! Ctrl-C interrupts it.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::RecordBatch;
+use arrow::array::{ArrayRef, Int64Array, LargeStringArray, RecordBatch, UInt64Array};
 use arrow::pyarrow::{PyArrowType, ToPyArrow};
 use chrono::{Datelike, Timelike};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyType, PyTzInfo,
+    PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType,
+    PyTzInfo,
 };
 use serde_json::Value;
 
 use crate::client::{Client, Options};
 use crate::convert::{self, Cell, Cells, Column, Kind, Row};
-use crate::ops::{self, Read, Write};
+use crate::ops::{self, Found, Read, Write};
+use crate::reply::Field;
 
 /// What the server takes in one request by default (`MaxHttpReqSize`).
 const REQUEST_BYTES: usize = 1024 * 1024;
@@ -37,9 +40,17 @@ const MAX_IDLE: usize = 8;
 /// string its character set, empty when not known.
 type ColumnSpec = (String, String, u8, bool, u8, u8, String);
 
+/// The keys of `read_values`.
+#[derive(FromPyObject)]
+enum Keys<'py> {
+    Tuples(Vec<Bound<'py, PyTuple>>),
+    Batch(PyArrowType<RecordBatch>),
+}
+
 /// The rows of one reply, in the form the caller asked for.
 enum Output {
     Rows(Vec<Option<Cells>>),
+    Found(Vec<Found>),
     Batch(RecordBatch),
 }
 
@@ -351,8 +362,8 @@ impl PyClient {
                 })
                 .collect();
             if !arrow {
-                let rows = self.client.batch_read_cells(&reads, timeout)?;
-                return Ok(rows.into_iter().map(Output::Rows).collect());
+                let rows = self.client.batch_read_rows(&reads, timeout)?;
+                return Ok(rows.into_iter().map(Output::Found).collect());
             }
             let rows = self.client.batch_read(&reads, timeout)?;
             rows.into_iter()
@@ -365,6 +376,33 @@ impl PyClient {
             list.append(py_output(py, output)?)?;
         }
         Ok(list)
+    }
+
+    /// Reads rows of one table by primary key, as `read` does. `keys` is a RecordBatch or, for a
+    /// primary key of integers and strings, a list with the tuple of each row. Returns per key a
+    /// list with the values of `columns` in that order, or None.
+    #[pyo3(signature = (table, keys, columns, timeout=None))]
+    fn read_values<'py>(
+        &self,
+        py: Python<'py>,
+        table: &Bound<'py, PyTable>,
+        keys: Keys<'py>,
+        columns: Vec<String>,
+        timeout: Option<f64>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let table = &table.get().table;
+        let keys = match keys {
+            Keys::Batch(batch) => batch.0,
+            Keys::Tuples(keys) => key_batch(table, &keys)?,
+        };
+        let timeout = seconds(timeout)?;
+        let read = [Read {
+            table,
+            keys: &keys,
+            columns: Some(&columns),
+        }];
+        let mut found = run(py, || self.client.batch_read_rows(&read, timeout))?;
+        py_values(py, found.remove(0), &columns)
     }
 
     /// Scans a table. `body` is the JSON of the scan request. `columns` names the columns the
@@ -413,13 +451,11 @@ impl PyClient {
             .collect::<PyResult<Vec<_>>>()?;
         let timeout = seconds(timeout)?;
         let found = run(py, || {
-            let rows = self.client.ronsql(database, query, timeout)?;
             if !arrow {
-                let rows = rows.into_iter().map(Some).collect();
-                return Ok(Output::Rows(
-                    convert::rows(rows, &types).map_err(ops::Error::Invalid)?,
-                ));
+                let found = self.client.ronsql_rows(database, query, &types, timeout)?;
+                return Ok(Output::Found(vec![found]));
             }
+            let rows = self.client.ronsql(database, query, timeout)?;
             // A result names its columns only in its rows; without rows, the given types do.
             let columns: Vec<(String, Option<Kind>)> = match rows.first() {
                 Some(row) => row
@@ -441,10 +477,7 @@ impl PyClient {
 }
 
 fn kind_of(columns: &[Column], name: &str) -> Option<Kind> {
-    columns
-        .iter()
-        .find(|column| column.name == name)
-        .map(|column| column.kind.clone())
+    convert::kind_of(columns, name).cloned()
 }
 
 /// Rows of `table` as cells, or as a RecordBatch of `columns`, by default all of the table's.
@@ -480,16 +513,145 @@ fn py_output<'py>(py: Python<'py>, output: Output) -> PyResult<Bound<'py, PyAny>
         Output::Batch(batch) => batch.to_pyarrow(py),
         Output::Rows(rows) => {
             let list = PyList::empty(py);
-            let mut names = Vec::new();
-            for row in rows {
-                match row {
-                    Some(cells) => list.append(py_row(py, cells, &mut names)?)?,
-                    None => list.append(py.None())?,
+            add_rows(&list, rows)?;
+            Ok(list.into_any())
+        }
+        Output::Found(replies) => {
+            let list = PyList::empty(py);
+            for found in replies {
+                match found {
+                    Found::Cells(rows) => add_rows(&list, rows)?,
+                    Found::Quick(text, rows) => {
+                        let names: Vec<_> =
+                            rows.names.iter().map(|n| PyString::new(py, n)).collect();
+                        let mut fields = rows.fields.into_iter();
+                        for found in rows.found {
+                            if !found {
+                                list.append(py.None())?;
+                                continue;
+                            }
+                            let row = PyDict::new(py);
+                            for (name, field) in names.iter().zip(fields.by_ref()) {
+                                row.set_item(name, py_field(py, &text, field)?)?;
+                            }
+                            list.append(row)?;
+                        }
+                    }
                 }
             }
             Ok(list.into_any())
         }
     }
+}
+
+fn add_rows(list: &Bound<'_, PyList>, rows: Vec<Option<Cells>>) -> PyResult<()> {
+    let py = list.py();
+    let mut names = Vec::new();
+    for row in rows {
+        match row {
+            Some(cells) => list.append(py_row(py, cells, &mut names)?)?,
+            None => list.append(py.None())?,
+        }
+    }
+    Ok(())
+}
+
+/// The rows of one table as lists with the values of `columns`, in that order: None for a row
+/// that was not found and for a column that its row does not hold.
+fn py_values<'py>(
+    py: Python<'py>,
+    replies: Vec<Found>,
+    columns: &[String],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    let none = || py.None().into_bound(py);
+    for found in replies {
+        let (text, rows) = match found {
+            Found::Quick(text, rows) => (text, rows),
+            Found::Cells(rows) => {
+                for row in rows {
+                    let Some(cells) = row else {
+                        list.append(none())?;
+                        continue;
+                    };
+                    let mut values = vec![none(); columns.len()];
+                    for (name, cell) in cells {
+                        if let Some(at) = columns.iter().position(|column| *column == name) {
+                            values[at] = py_cell(py, cell)?;
+                        }
+                    }
+                    list.append(PyList::new(py, values)?)?;
+                }
+                continue;
+            }
+        };
+        let width = rows.names.len();
+        let mut fields = rows.fields.into_iter();
+        // The server gives the columns in the order they were asked for.
+        let places: Option<Vec<Option<usize>>> = (rows.names != columns).then(|| {
+            let place = |name| columns.iter().position(|column| column == name);
+            rows.names.iter().map(place).collect()
+        });
+        let mut values = Vec::with_capacity(columns.len());
+        for found in rows.found {
+            if !found {
+                list.append(none())?;
+                continue;
+            }
+            match &places {
+                None => {
+                    for field in fields.by_ref().take(width) {
+                        values.push(py_field(py, &text, field)?);
+                    }
+                }
+                Some(places) => {
+                    values.resize(columns.len(), none());
+                    for (place, field) in places.iter().zip(fields.by_ref()) {
+                        if let Some(at) = place {
+                            values[*at] = py_field(py, &text, field)?;
+                        }
+                    }
+                }
+            }
+            list.append(PyList::new(py, values.drain(..))?)?;
+        }
+    }
+    Ok(list)
+}
+
+/// The keys given as tuples, as the columns `primary_key` of `table`, which are integers or text.
+fn key_batch(table: &ops::Table, keys: &[Bound<'_, PyTuple>]) -> PyResult<RecordBatch> {
+    let mut arrays: Vec<(&str, ArrayRef)> = Vec::with_capacity(table.primary_key.len());
+    for (at, name) in table.primary_key.iter().enumerate() {
+        let values = keys.iter().map(|key| key.get_item(at));
+        let array: ArrayRef = match convert::kind_of(&table.columns, name) {
+            Some(Kind::Integer {
+                bits: 64,
+                unsigned: true,
+            }) => Arc::new(UInt64Array::from(
+                values
+                    .map(|value| value?.extract::<u64>())
+                    .collect::<PyResult<Vec<_>>>()?,
+            )),
+            Some(Kind::Integer { .. }) => Arc::new(Int64Array::from(
+                values
+                    .map(|value| value?.extract::<i64>())
+                    .collect::<PyResult<Vec<_>>>()?,
+            )),
+            Some(Kind::Text | Kind::ForeignText { .. }) => Arc::new(LargeStringArray::from(
+                values
+                    .map(|value| value?.extract::<String>())
+                    .collect::<PyResult<Vec<_>>>()?,
+            )),
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "the key column '{name}' is neither an integer nor a string"
+                )));
+            }
+        };
+        arrays.push((name, array));
+    }
+    RecordBatch::try_from_iter(arrays).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 /// `cells` as a dict. `names` has the column names of the row before it as Python strings, by
@@ -531,6 +693,30 @@ fn py_datetime(py: Python<'_>, micros: i64, utc: bool) -> PyResult<Bound<'_, PyA
         zone.as_ref(),
     )?;
     Ok(datetime.into_any())
+}
+
+/// `field` of the reply `text`.
+fn py_field<'py>(py: Python<'py>, text: &str, field: Field) -> PyResult<Bound<'py, PyAny>> {
+    let part = |place: Range<u32>| &text[place.start as usize..place.end as usize];
+    Ok(match field {
+        Field::Null => py.None().into_bound(py),
+        Field::Int(value) => value.into_pyobject(py)?.into_any(),
+        Field::Float(value) => PyFloat::new(py, value).into_any(),
+        Field::Text(place) => PyString::new(py, part(place)).into_any(),
+        // Python reads the text faster than it takes the parts of a time.
+        Field::Datetime(place) => from_iso(py)?.call1((part(place),))?,
+        Field::Timestamp(place) => from_iso(py)?.call1((format!("{}+00:00", part(place)),))?,
+        Field::Cell(cell) => py_cell(py, cell)?,
+    })
+}
+
+fn from_iso(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+    static READ: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    READ.get_or_try_init(py, || {
+        let datetime = py.import("datetime")?.getattr("datetime")?;
+        Ok(datetime.getattr("fromisoformat")?.unbind())
+    })
+    .map(|read| read.bind(py))
 }
 
 fn no_date() -> PyErr {

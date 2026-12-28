@@ -307,6 +307,24 @@ class Connection:
                 rows[position] = row
         return rows
 
+    def _read_values(
+        self,
+        table: Table,
+        keys: Sequence[tuple[Any, ...]],
+        columns: Sequence[str],
+        *,
+        timeout: float | None = None,
+    ) -> list[list[Any] | None]:
+        """`_batch_read` of one table. A key is a tuple with the values of the primary key, each
+        of its column's Python type. Returns per key the list of the values of `columns`, or
+        None when there is no such row."""
+        names = table.primary_key
+        kinds = {table.schema.column(name).type.kind for name in names}
+        given: Any = keys
+        if not kinds <= {"integer", "string", "text"}:
+            given = _arrow([dict(zip(names, key)) for key in keys], table.schema)[0][0]
+        return self._rest.read_values(table._handle(self._native), given, columns, timeout)
+
     def _scan_rows(
         self,
         table: Table,

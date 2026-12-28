@@ -18,7 +18,7 @@ Online feature store requests, measured on RonDB through the `hops` library and 
 | Workload | Request |
 |---|---|
 | `vector` | The 64 features of one customer |
-| `batch` | The 64 features of `b` customers in one call. `hops` sends at most 256 rows per HTTP request, so `b=500` is two requests, one after the other |
+| `batch` | The 64 features of `b` customers in one call. `hops` sends at most 256 rows per HTTP request, so `b=500` is two requests. They went one after the other in the version measured here |
 | `projection` | `c` of the 64 features of `b` customers |
 | `latest` | The newest `n` events of a customer |
 | `aggregate` | Count, sum, minimum, maximum and average over the newest `n` events of a customer |
@@ -95,7 +95,7 @@ p99 in ms and, in brackets, requests per second. `projection c=64` sends the sam
 - **Key reads, newest events and aggregates over up to 250 rows:** RonDB has 1.9 to 3.9 times the peak for single vectors, aggregates and the newest 50 and 100 events, and 1.5 times for the newest 250. At 128 clients its p99 is 1.1 to 2.6 ms, against 6.1 to 8.4 ms.
 - **Aggregates over 500 and 1,000 rows:** 1.4 and 1.1 times the peak. Over 1,000 rows Lakebase has the lower p99 at 128 clients, 7.9 against 9.2 ms.
 - **10,000 rows per request:** RonDB has 1.3 to 1.8 times the peak. Lakebase has the lower p99 at 128 clients when all or half of the rows count, 85 against 151 ms without a filter. RonDB has it when 1 or 10 percent do.
-- **Batches of whole rows:** 1.3 to 1.6 times the peak. RonDB has the lower p99 from 32 to 512 clients at every level measured on both. At 8 clients Lakebase has it for 250 and 500 rows, 9.5 against 11.8 ms and 15.2 against 23.3 ms. At its peak RonDB has a p99 of 47 ms for 100 rows and 541 ms for 500, Lakebase 34 and 129 ms, with fewer clients. The clients used 85 to 92 percent of their CPUs there, so the servers were not at their limit.
+- **Batches of whole rows:** 1.3 to 1.6 times the peak. RonDB has the lower p99 from 32 to 512 clients at every level measured on both. At 8 clients Lakebase has it for 250 and 500 rows, 9.5 against 11.8 ms and 15.2 against 23.3 ms. At its peak RonDB has a p99 of 47 ms for 100 rows and 541 ms for 500, Lakebase 34 and 129 ms, with fewer clients. The clients used 85 to 92 percent of their CPUs there, so the servers were not at their limit: see [Where the client is the limit](#where-the-client-is-the-limit).
 - **Lakebase is ahead** in peak throughput for the newest 500 events and for batches of 100 rows with 4 columns, by 7 and 5 percent.
 - **The peaks have different latencies.** At its peak of 135,554 vectors/s Lakebase had a p99 of 73 ms, at 87,186/s one of 7.8 ms. RonDB had 3.4 ms at 362,651/s. For aggregates over 100 rows or more it is the other way round: over 10,000 rows RonDB had 795 ms at its peak, Lakebase 85 ms. `report.py` prints every level.
 - **A fifth REST server** ($4.56 per hour, 114 vCPUs) raises the peaks of the newest events by up to 10 percent and that of aggregates over 50 rows by 21 percent. Elsewhere the difference is within the variation between runs: large aggregates are limited by the data nodes, vectors by the clients.
@@ -116,6 +116,41 @@ The first run used an earlier `hops` and a fifth REST server. In batches of whol
 | 500 | 3,377 | 5,330 | 4,227 |
 
 Single vectors rose from 332,194 to 364,873/s. In the column with a fifth REST server, `aggregate`, `filter_aggregate` and `filter_latest` are from the first run and the others from the second.
+
+### Where the client is the limit
+
+`client_cpu` in the results says how much of the 96 vCPUs of the six client machines the RonDB runs used at their peak:
+
+| Workload | Client CPU at the peak |
+|---|---|
+| latest n=50, 100 and 250, filter_latest pct=50 | 93 to 97% |
+| batches of 50 to 500 whole rows | 88 to 91% |
+| vector, projection b=1 | 80 to 85% |
+| latest n=500 | 73% |
+| aggregate n=50, n=100 | 70%, 52% |
+| projection b=100 with c=16, c=4 | 40%, 26% |
+| filter_latest pct=10 | 28% |
+| aggregate n=250 and more, all filter_aggregate, filter_latest pct=1 | 1 to 22% |
+
+In the first three lines the clients were at or near their limit, so those peaks are lower bounds of what the servers can do. In the last three the client is not the limit. Lakebase runs used at most 14% of the client CPUs.
+
+`hops` has been changed since, and **the tables above have not been measured again**. It reads a reply in one pass, makes the vectors of a view over one table without a dict per row, and sends the requests of a batch above 256 rows at the same time. CPU time of the client per request before and after, on one core of an x86_64 laptop against a local server that sends stored replies over TLS (lowest of three runs):
+
+| Request | Before, us | After, us | Ratio |
+|---|---|---|---|
+| vector | 151 | 61 | 2.5 |
+| projection c=4 b=1 | 91 | 34 | 2.7 |
+| projection c=4 b=100 | 626 | 173 | 3.6 |
+| batch b=50 | 1,216 | 327 | 3.7 |
+| batch b=100 | 2,217 | 595 | 3.7 |
+| batch b=250 | 5,745 | 1,402 | 4.1 |
+| batch b=500 | 11,096 | 3,088 | 3.6 |
+| latest n=50 | 141 | 85 | 1.7 |
+| latest n=100 | 247 | 116 | 2.1 |
+| latest n=500 | 1,022 | 364 | 2.8 |
+| aggregate n=50 | 61 | 50 | 1.2 |
+
+These are times of the client alone. They do not say what throughput the servers then reach.
 
 ### Partitions
 

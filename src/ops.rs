@@ -13,6 +13,7 @@
 //! column as it is. A caller for whom that is not what a null means asks for an error instead.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::array::RecordBatch;
@@ -21,7 +22,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::client::{Client, Failure, Method};
-use crate::convert::{self, Cells, Column, Encoder, Object, Row, RowReader, json_string};
+use crate::convert::{self, Cells, Column, Encoder, Object, Row, json_string};
+use crate::reply::{self, KindOf};
 
 /// Further attempts of a read that could not connect.
 const READ_RETRIES: u32 = 2;
@@ -152,6 +154,14 @@ pub struct Read<'a> {
     pub keys: &'a RecordBatch,
     /// Columns to read, none of them a key column; `None` reads whole rows.
     pub columns: Option<&'a [String]>,
+}
+
+/// Rows of one reply.
+#[derive(Debug)]
+pub enum Found {
+    /// The reply, which holds the text of the fields, and what was read in it.
+    Quick(Arc<String>, reply::Rows),
+    Cells(Vec<Option<Cells>>),
 }
 
 /// The rows of one batch as the bodies of the operations that address them.
@@ -460,38 +470,76 @@ impl Client {
         parts: &[Read],
         timeout: Option<Duration>,
     ) -> Result<Vec<Vec<Option<Row>>>, Error> {
-        self.batch(parts, timeout, |_, body| found(body))
-    }
-
-    /// As `batch_read`, with the values of the rows read for the kinds of their columns.
-    pub fn batch_read_cells(
-        &self,
-        parts: &[Read],
-        timeout: Option<Duration>,
-    ) -> Result<Vec<Vec<Option<Cells>>>, Error> {
-        let mut readers: Vec<RowReader> = parts
+        let mut rows: Vec<Vec<Option<Row>>> = parts
             .iter()
-            .map(|part| RowReader::new(&part.table.columns))
+            .map(|read| Vec::with_capacity(read.keys.num_rows()))
             .collect();
-        self.batch(parts, timeout, |part, body| {
-            match readers[part].read(body) {
-                Some(cells) => Ok(cells),
-                // Again as any reply is read, for the values and the errors of that.
-                None => {
-                    let row = convert::rows(vec![Some(found(body)?)], &parts[part].table.columns);
-                    Ok(row.map_err(Error::Invalid)?.remove(0).unwrap_or_default())
-                }
+        let mut misfit = None;
+        self.exchange_reads(parts, timeout, |places, reply| {
+            let read = rows_of(&text(reply)?, places, &mut misfit, |_, body| found(body))?;
+            for ((part, _), row) in places.iter().zip(read) {
+                rows[*part].push(row);
             }
-        })
+            Ok(())
+        })?;
+        match misfit {
+            Some(reason) => Err(Error::Invalid(reason)),
+            None => Ok(rows),
+        }
     }
 
-    /// Sends the reads of `batch_read`. `row` makes the row of a part from the body of a result.
-    fn batch<T>(
+    /// As `batch_read`, with the values read for the kinds of their columns. Returns for each
+    /// part its rows in the replies they came in.
+    pub fn batch_read_rows(
         &self,
         parts: &[Read],
         timeout: Option<Duration>,
-        mut row: impl FnMut(usize, &str) -> Result<T, Error>,
-    ) -> Result<Vec<Vec<Option<T>>>, Error> {
+    ) -> Result<Vec<Vec<Found>>, Error> {
+        let kinds: Vec<_> = parts
+            .iter()
+            .map(|part| |name: &str| convert::kind_of(&part.table.columns, name))
+            .collect();
+        let mut found: Vec<Vec<Found>> = parts.iter().map(|_| Vec::new()).collect();
+        let mut misfit = None;
+        self.exchange_reads(parts, timeout, |places, reply| {
+            let text = text(reply)?;
+            let runs: Vec<&[(usize, usize)]> = places.chunk_by(|a, b| a.0 == b.0).collect();
+            let shape: Vec<(usize, KindOf)> = runs
+                .iter()
+                .map(|run| (run.len(), &kinds[run[0].0] as KindOf))
+                .collect();
+            if let Some(read) = reply::batch(&text, &shape) {
+                let text = Arc::new(text);
+                for (run, rows) in runs.iter().zip(read) {
+                    found[run[0].0].push(Found::Quick(Arc::clone(&text), rows));
+                }
+                return Ok(());
+            }
+            // Again as any reply is read, for the values and the errors of that.
+            let mut rows = rows_of(&text, places, &mut misfit, |part, body| {
+                let row = convert::rows(vec![Some(self::found(body)?)], &parts[part].table.columns);
+                Ok(row.map_err(Error::Invalid)?.remove(0).unwrap_or_default())
+            })?
+            .into_iter();
+            for run in runs {
+                found[run[0].0].push(Found::Cells(rows.by_ref().take(run.len()).collect()));
+            }
+            Ok(())
+        })?;
+        match misfit {
+            Some(reason) => Err(Error::Invalid(reason)),
+            None => Ok(found),
+        }
+    }
+
+    /// Sends the reads of `batch_read` and gives `take` each reply with the places, part and
+    /// row, that its results are for.
+    fn exchange_reads(
+        &self,
+        parts: &[Read],
+        timeout: Option<Duration>,
+        mut take: impl FnMut(&[(usize, usize)], Vec<u8>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut operations = Vec::with_capacity(parts.len());
         let mut places = Vec::new();
         for (part, read) in parts.iter().enumerate() {
@@ -527,12 +575,6 @@ impl Client {
             let (part, row) = places[at];
             operations[part].entry(row, false, out)
         };
-        let mut rows: Vec<Vec<Option<T>>> = parts
-            .iter()
-            .map(|read| Vec::with_capacity(read.keys.num_rows()))
-            .collect();
-        // A value its column cannot hold is reported after what the server says is wrong.
-        let mut misfit = None;
         let end = timeout.map(|timeout| Instant::now() + timeout);
         for range in self.requests(places.len(), shared.len(), &entry)? {
             let left = end.map(|end| end.saturating_duration_since(Instant::now()));
@@ -545,45 +587,9 @@ impl Client {
             }
             let body = request(range.clone(), &entry, &shared)?;
             let reply = self.exchange(Method::Post, "/batch", &body, left, false)?;
-            let results = parse::<Object<BatchReply>>(&reply)?.0.result;
-            if results.len() != range.len() {
-                return Err(unreadable(format!(
-                    "{} results for {} reads",
-                    results.len(),
-                    range.len()
-                )));
-            }
-            for (at, Object(result)) in range.zip(results) {
-                let part = places[at].0;
-                let body = result.body.map_or("null", RawValue::get);
-                let row = match (result.code, result.message) {
-                    (200, _) => match row(part, body) {
-                        Ok(row) => Some(row),
-                        Err(Error::Invalid(reason)) => {
-                            misfit.get_or_insert(reason);
-                            None
-                        }
-                        Err(error) => return Err(error),
-                    },
-                    (404, None) => None,
-                    (status, message) => {
-                        return Err(Error::Status {
-                            status,
-                            message: match message {
-                                Some(message) => message,
-                                None => parse::<Value>(body.as_bytes())?.to_string(),
-                            },
-                            failed: Vec::new(),
-                        });
-                    }
-                };
-                rows[part].push(row);
-            }
+            take(&places[range], reply)?;
         }
-        match misfit {
-            Some(reason) => Err(Error::Invalid(reason)),
-            None => Ok(rows),
-        }
+        Ok(())
     }
 
     /// Scans a table. `body` is the JSON of the scan request: its limit, and optionally its
@@ -606,6 +612,35 @@ impl Client {
         query: &str,
         timeout: Option<Duration>,
     ) -> Result<Vec<Row>, Error> {
+        let reply = self.statement(database, query, timeout)?;
+        Ok(parse::<Object<RowsReply>>(&reply)?.0.data)
+    }
+
+    /// As `ronsql`, with the values read for the kinds that `types` gives the columns it names.
+    pub fn ronsql_rows(
+        &self,
+        database: &str,
+        query: &str,
+        types: &[Column],
+        timeout: Option<Duration>,
+    ) -> Result<Found, Error> {
+        let text = text(self.statement(database, query, timeout)?)?;
+        if let Some(rows) = reply::data(&text, &|name| convert::kind_of(types, name)) {
+            return Ok(Found::Quick(Arc::new(text), rows));
+        }
+        let rows = parse::<Object<RowsReply>>(text.as_bytes())?.0.data;
+        let rows = rows.into_iter().map(Some).collect();
+        convert::rows(rows, types)
+            .map(Found::Cells)
+            .map_err(Error::Invalid)
+    }
+
+    fn statement(
+        &self,
+        database: &str,
+        query: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, Error> {
         let mut statement = query.trim_end().to_string();
         // RonSQL takes a statement only with its terminator.
         if !statement.ends_with(';') {
@@ -616,14 +651,13 @@ impl Client {
             "database": database,
             "outputFormat": "JSON",
         });
-        let reply = self.exchange(
+        self.exchange(
             Method::Post,
             "/ronsql",
             body.to_string().as_bytes(),
             timeout,
             false,
-        )?;
-        Ok(parse::<Object<RowsReply>>(&reply)?.0.data)
+        )
     }
 
     /// Sends `count` write or delete operations and reads each row's own status from the
@@ -889,6 +923,51 @@ fn found(body: &str) -> Result<Row, Error> {
         },
         _ => Err(unreadable("a read result without a body".to_string())),
     }
+}
+
+/// The rows of a reply to a batch read, for `places`, each made by `row` from its part and the
+/// body of its result. The first value that its column cannot hold goes to `misfit`: it is
+/// reported after what the server says is wrong.
+fn rows_of<T>(
+    reply: &str,
+    places: &[(usize, usize)],
+    misfit: &mut Option<String>,
+    mut row: impl FnMut(usize, &str) -> Result<T, Error>,
+) -> Result<Vec<Option<T>>, Error> {
+    let results = parse::<Object<BatchReply>>(reply.as_bytes())?.0.result;
+    if results.len() != places.len() {
+        return Err(unreadable(format!(
+            "{} results for {} reads",
+            results.len(),
+            places.len()
+        )));
+    }
+    let mut rows = Vec::with_capacity(places.len());
+    for ((part, _), Object(result)) in places.iter().zip(results) {
+        let body = result.body.map_or("null", RawValue::get);
+        rows.push(match (result.code, result.message) {
+            (200, _) => match row(*part, body) {
+                Ok(row) => Some(row),
+                Err(Error::Invalid(reason)) => {
+                    misfit.get_or_insert(reason);
+                    None
+                }
+                Err(error) => return Err(error),
+            },
+            (404, None) => None,
+            (status, message) => {
+                return Err(Error::Status {
+                    status,
+                    message: match message {
+                        Some(message) => message,
+                        None => parse::<Value>(body.as_bytes())?.to_string(),
+                    },
+                    failed: Vec::new(),
+                });
+            }
+        });
+    }
+    Ok(rows)
 }
 
 fn unreadable(reason: String) -> Error {

@@ -90,6 +90,17 @@ class Client:
         columns)`. Returns one entry per part: a list with a dict or None per key, or with
         `arrow` a RecordBatch with a row per key, all null for a key without a row."""
 
+    def read_values(
+        self,
+        table: Table,
+        keys: Sequence[tuple[int | str, ...]] | pyarrow.RecordBatch,
+        columns: Sequence[str],
+        timeout: float | None = None,
+    ) -> list[list[Any] | None]:
+        """Reads rows of one table by primary key. `keys` are the rows of a RecordBatch, or
+        tuples with the values of a primary key of integer and string columns. Returns per key
+        the values of `columns` in that order, or None."""
+
     def scan(
         self,
         table: Table,
