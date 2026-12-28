@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from hops import errors, serving
 from hops._unsupported import refuse
+from hops.sql.model import COLLECT
 from hops.transformation import MODEL_DEPENDENT, ON_DEMAND
 
 if TYPE_CHECKING:
@@ -74,18 +75,23 @@ class FeatureViewOnline:
         self._vector_plan()
         self._helper_plan()
 
-    def _vector_plan(self) -> serving.ServingPlan:
-        plan = getattr(self, "_compiled_vector_plan", None)
+    def _vector_plan(self, transform: bool = True, on_demand: bool = True) -> serving.ServingPlan:
+        """The plan that reads the vector features and what the functions that
+        run read besides them."""
+        read = set(self._vector_names())
+        if on_demand:
+            read.update(self._transformations.inputs(online=True, transform=transform))
+        plans = self.__dict__.setdefault("_compiled_vector_plans", {})
+        names = frozenset(read)
+        plan = plans.get(names)
         if plan is None:
-            read = set(self._vector_names())
-            read.update(self._transformations.inputs(online=True))
             plan = serving.compile_plan(
                 self.resolved,
                 self.serving_keys,
                 [feature for feature in self.resolved.features if feature.name in read],
                 self.labels,
             )
-            self._compiled_vector_plan = plan
+            plans[names] = plan
         return plan
 
     def _helper_plan(self) -> serving.ServingPlan:
@@ -122,7 +128,10 @@ class FeatureViewOnline:
         context: Mapping[str, Any] | None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """The vectors of a read after transformation, and their columns."""
-        plan = self._vector_plan()
+        # As in Hopsworks: with the model-dependent features come the
+        # on-demand ones, which they can be computed from.
+        on_demand = on_demand_features or transform
+        plan = self._vector_plan(transform, on_demand)
         rows: list[dict[str, Any]] = []
         if entries:
             rows = plan.read(
@@ -132,14 +141,8 @@ class FeatureViewOnline:
                 timeout=timeout,
                 passed=passed,
             )
-        if not len(self._transformations):
+        if not self._transformations.runs(transform=transform, on_demand=on_demand):
             return rows, list(plan.features)
-        if not transform and not on_demand_features:
-            names = self._vector_names()
-            return [{name: row[name] for name in names} for row in rows], names
-        # As in Hopsworks: with the model-dependent features come the
-        # on-demand ones, which they can be computed from.
-        on_demand = on_demand_features or transform
         functions = self._bound_functions() if transform else self._transformations
         if passed:
             entries = [
@@ -374,12 +377,15 @@ class FeatureViewOnline:
             form, names = "list", []
         else:
             names = self._vector_names()
-            rows, form = _rows_of(feature_vector, names, self.labels, request_parameters)
+            rows, form, several = _rows_of(
+                feature_vector, names, self.labels, self._collected(), request_parameters
+            )
         return self._computed(
             self._transformations,
             rows,
             names,
             return_type or form,
+            several,
             request_parameters=request_parameters,
             context=transformation_context,
             transform=False,
@@ -404,15 +410,19 @@ class FeatureViewOnline:
             )
             return feature_vector
         names = self._transformations.columns(self._vector_names(), transform=False)
-        rows, form = _rows_of(feature_vector, names, self.labels)
+        rows, form, several = _rows_of(feature_vector, names, self.labels, self._collected())
         return self._computed(
             self._bound_functions(),
             rows,
             names,
             return_type or form,
+            several,
             context=transformation_context,
             on_demand=False,
         )
+
+    def _collected(self) -> frozenset[str]:
+        return frozenset(f.name for f in self.resolved.features if f.kind == COLLECT)
 
     @staticmethod
     def _computed(
@@ -420,6 +430,7 @@ class FeatureViewOnline:
         rows: list[dict[str, Any]],
         names: list[str],
         return_type: str,
+        several: bool,
         *,
         context: Mapping[str, Any] | None,
         request_parameters: Any = None,
@@ -436,7 +447,7 @@ class FeatureViewOnline:
         )
         columns = functions.columns(names, transform=transform, on_demand=on_demand)
         rows = [{name: row[name] for name in columns} for row in rows]
-        return _vectors(rows, columns, return_type, batch=len(rows) != 1)
+        return _vectors(rows, columns, return_type, batch=several)
 
     def execute_odts(
         self,
@@ -512,8 +523,7 @@ class FeatureViewOnline:
         fields under their own names; `limit` keeps the most recent of them.
         Of a view of one table without joins, whose primary key ends in its
         event time and has an ordered index, these are the `limit` most recent
-        rows of the entity as feature vectors, newest first, read with the
-        connection of the table.
+        rows of the entity as feature vectors, newest first.
 
         `serving_keys` gives the entity key: the primary key without the order
         column. `timeout`, in seconds, bounds the request in place of the
@@ -554,10 +564,15 @@ def _alias(serving_keys: Any, entry: Any, method: str, optional: bool = False) -
 
 
 def _rows_of(
-    data: Any, names: Sequence[str], labels: Collection[str], request_parameters: Any = None
-) -> tuple[list[dict[str, Any]], str]:
-    """Feature vectors of the features `names` as dicts, and the return type
-    that has their form. A DataFrame can have further columns, for the
+    data: Any,
+    names: Sequence[str],
+    labels: Collection[str],
+    collected: Collection[str],
+    request_parameters: Any = None,
+) -> tuple[list[dict[str, Any]], str, bool]:
+    """Feature vectors of the features `names` as dicts, the return type that
+    has their form, and whether they are several: not for one vector and not
+    for a DataFrame of one row. A DataFrame can have further columns, for the
     functions to read, and lack those that every row has a request parameter
     for.
     Ported from VectorServer._check_feature_vectors_type_and_convert_to_dict."""
@@ -567,10 +582,12 @@ def _rows_of(
             {name: None if _is_nan(value) else value for name, value in row.items()}
             for row in data.to_dict(orient="records")
         ]
-        return _named_rows(rows, data.columns, names, labels, request_parameters), "pandas"
+        rows = _named_rows(rows, data.columns, names, labels, request_parameters)
+        return rows, "pandas", len(rows) != 1
     if module == "polars":
         rows = data.to_dicts()
-        return _named_rows(rows, data.columns, names, labels, request_parameters), "polars"
+        rows = _named_rows(rows, data.columns, names, labels, request_parameters)
+        return rows, "polars", len(rows) != 1
     if module == "numpy":
         data = data.tolist()
     if not isinstance(data, (list, tuple)):
@@ -579,13 +596,16 @@ def _rows_of(
             f"{type(data).__name__}"
         )
     several = bool(data) and all(isinstance(each, (list, tuple)) for each in data)
+    if several and len(data) == len(names) and collected.issuperset(names):
+        # One vector of collected features, each a list of dicts.
+        several = not all(isinstance(row, Mapping) for each in data for row in each)
     vectors = data if several else [data]
     for vector in vectors:
         if len(vector) != len(names):
             raise errors.FeatureViewError(
                 f"a feature vector has {len(vector)} values where the features are {list(names)}"
             )
-    return [dict(zip(names, vector)) for vector in vectors], "list"
+    return [dict(zip(names, vector)) for vector in vectors], "list", several
 
 
 def _named_rows(

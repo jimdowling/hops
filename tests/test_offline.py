@@ -159,13 +159,15 @@ class Answer:
 
 class StandIn:
     """Stands in for a DuckDB connection: records what is executed and answers
-    the two questions `CatalogOffline.relation` asks."""
+    the questions `CatalogOffline.relation` asks. `properties` has those of a
+    table by its name, and None stands for a DuckDB that cannot read them."""
 
     class CatalogException(Exception):
         pass
 
     def __init__(self, tables):
         self.tables = tables
+        self.properties = {}
         self.executed = []
         self.asked = []
 
@@ -177,6 +179,11 @@ class StandIn:
 
     def sql(self, statement):
         self.asked.append(statement)
+        if "iceberg_table_properties" in statement:
+            if self.properties is None:
+                raise self.CatalogException("Table Function does not exist!")
+            found = next((p for name, p in self.properties.items() if name in statement), {})
+            return Answer(list(found.items()))
         for name, (columns, snapshots) in self.tables.items():
             if name in statement:
                 if statement.startswith("DESCRIBE"):
@@ -330,13 +337,30 @@ class TestCatalogOffline:
         assert offline.relation(owners) == Relation(("lake", "crm", "owners"), MIRROR, 5)
         # A table lakeSync has created and not written to yet has no snapshot.
         assert offline.relation(empty) == Relation(("lake", "shop", "empty"), MIRROR, empty=True)
-        assert stand_in.asked[:2] == [
+        assert stand_in.asked[:3] == [
             'DESCRIBE "lake"."shop"."accounts"',
+            'SELECT key, value FROM iceberg_table_properties("lake"."shop"."accounts")',
             (
                 'SELECT snapshot_id FROM iceberg_snapshots("lake"."shop"."accounts") '
                 "ORDER BY sequence_number DESC LIMIT 1"
             ),
         ]
+
+    @pytest.mark.parametrize(
+        ("properties", "mode"),
+        [
+            ({"lakesync.mode": "mirror"}, MIRROR),
+            ({"lakesync.mode": "append"}, APPEND),
+            ({"write.parquet.compression-codec": "zstd"}, APPEND),
+            (None, APPEND),
+        ],
+    )
+    def test_a_column_of_the_name_op_does_not_make_an_append_table(
+        self, stand_in, properties, mode
+    ):
+        stand_in.properties = properties and {'"lake"."shop"."accounts"': properties}
+
+        assert catalog().relation(accounts).mode == mode
 
     def test_the_mode_is_read_once_and_the_snapshot_every_time(self, stand_in):
         offline = catalog()

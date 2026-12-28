@@ -79,6 +79,51 @@ countries = table(
 )
 
 
+def test_the_sum_and_average_of_a_year_are_refused():
+    built = table("built", {"id": "int", "ts": "datetime", "y": "year"}, ["id", "ts"], "ts")
+
+    def statement(function):
+        return aggregate_statement(root_of(built.select([]).aggregate({"y": [function]})))
+
+    for function in ("sum", "avg"):
+        with pytest.raises(errors.UnservableError, match="of the YEAR column y"):
+            statement(function)
+    for function in ("min", "max", "count"):
+        statement(function)
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "linked"),
+    [
+        ("int", "int", True),
+        ("int", "bigint", False),
+        ("int", "int unsigned", False),
+        ("decimal(10,2)", "decimal(12,2)", False),
+        ("varchar(8)", "varchar(8)", True),
+        ("varchar(8)", "varchar(16)", False),
+        (
+            ColumnType("string", length=8, collation="utf8mb4_bin"),
+            ColumnType("string", length=8, collation="utf8mb4_0900_ai_ci"),
+            False,
+        ),
+        (ColumnType("string", length=8, collation="utf8mb4_bin"), "varchar(8)", True),
+    ],
+)
+def test_a_chain_joins_columns_of_one_type_only(left, right, linked):
+    first = table("first", {"user_id": "bigint", "place": left}, ["user_id"])
+    second = table("second", {"place": right, "name": "varchar(8)"}, ["place"])
+    query = labels.select(["label"]).join(
+        first.select([]).join(second.select(["name"]), on=["place"]), on=["user_id"]
+    )
+    [node] = [join.right for join in root_of(query).joins]
+
+    if linked:
+        assert "place" in chain_statements(node, ["name"])[0].text
+    else:
+        with pytest.raises(errors.UnservableError, match="whose type is not that of place"):
+            chain_statements(node, ["name"])
+
+
 def root_of(query):
     return resolve(query, PERSISTED).root
 

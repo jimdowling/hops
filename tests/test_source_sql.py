@@ -14,8 +14,9 @@ import pytest
 
 import hops
 from hops.errors import QueryError
+from hops.offline import TableOffline
 from hops.resolve import resolve
-from hops.schema import Ring
+from hops.schema import ColumnType, Ring, TableSchema
 from hops.sql.dialect import DUCKDB, SPARK
 from hops.sql.naming import APPEND, MIRROR, PlainNaming, Relation
 from hops.sql.offline import generate
@@ -284,3 +285,48 @@ class TestExecuted:
         result = con.sql(generate(resolve(tx.select(["user_id", "note"])), "duckdb", naming))
 
         assert result.fetchall() == [(1, "a")]
+
+
+class TestTextKeys:
+    """A string key under a collation in which two different strings are equal."""
+
+    def named(self, name, collation):
+        return hops.Table(
+            TableSchema.declare(
+                "shop",
+                name,
+                {
+                    "name": ColumnType("string", length=16, collation=collation),
+                    "ts": "datetime(6)",
+                    "amount": "int",
+                },
+                ["name", "ts"],
+            ),
+            event_time="ts",
+        )
+
+    def lake(self, mode):
+        columns = {"name": [], "ts": [], "amount": [], "_op": [], "_gci": [], "_seq": []}
+        rows = pa.table({name: pa.array([], pa.string()) for name in columns})
+        return TableOffline({("shop", name): (rows, mode) for name in ("spend", "people")})
+
+    @pytest.mark.parametrize(
+        ("collation", "refused"),
+        [("utf8mb4_0900_ai_ci", True), ("utf8mb4_bin", True), ("utf8mb4_0900_bin", False)]
+        + [("", False)],
+    )
+    def test_what_groups_joins_and_ranks_by_it(self, collation, refused):
+        spend, people = self.named("spend", collation), self.named("people", collation)
+        plain = spend.select(["amount"])
+        grouped = spend.select([]).aggregate({"amount": ["sum"]})
+        joined = spend.select(["amount"]).join(people.select(["amount"]), on=["name"], prefix="p_")
+        for query, mode in ((plain, APPEND), (grouped, MIRROR), (joined, MIRROR)):
+            offline = self.lake(mode)
+            naming = offline.naming([spend, people])
+            if refused:
+                with pytest.raises(QueryError, match=f"has the collation {collation}"):
+                    generate(resolve(query), "duckdb", naming)
+            else:
+                generate(resolve(query), "duckdb", naming)
+        # The rows of a mirror-mode table are read as they are.
+        generate(resolve(plain), "duckdb", self.lake(MIRROR).naming([spend]))

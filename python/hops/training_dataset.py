@@ -357,10 +357,10 @@ def random_parts(
     """`table` in random parts: the training part first, then one part per
     size, each with its share of the rows rounded to whole rows.
 
-    The rows are shuffled from an order that depends on their values only, by
-    the columns of `identity` before the others: a query gives its rows in no
-    defined order, and a seed has to give the same parts whatever order they
-    came in and whichever other columns were read with them.
+    The rows are shuffled from the order of their values in the columns of
+    `identity`: a query gives its rows in no defined order, and a seed has to
+    give the same parts whatever order they came in and whichever other
+    columns were read with them.
     """
     order = _canonical_order(table, identity)
     random.Random(seed).shuffle(order)
@@ -377,10 +377,10 @@ def _canonical_order(table: pa.Table, identity: Collection[str]) -> list[int]:
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    names = [name for name in table.column_names if name in identity]
-    names += [name for name in table.column_names if name not in identity]
     columns = []
-    for name in names:
+    for name in table.column_names:
+        if name not in identity:
+            continue
         column = table.column(name)
         if pa.types.is_nested(column.type):
             # Arrow sorts no nested values; their text orders them as well as

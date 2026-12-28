@@ -93,7 +93,11 @@ fn raise(py: Python<'_>, error: ops::Error) -> PyErr {
         ops::Error::Unavailable(message) => ("UnavailableError", 0, message, Vec::new()),
         ops::Error::UnknownOutcome(message) => ("UnknownOutcomeError", 0, message, Vec::new()),
         // Not an UnavailableError, which says that trying again is safe.
-        ops::Error::Partial { status, message } => ("RonDBError", status, message, Vec::new()),
+        ops::Error::Partial {
+            status,
+            message,
+            failed,
+        } => ("RonDBError", status, message, failed),
         ops::Error::Status {
             status,
             message,
@@ -318,7 +322,7 @@ impl PyClient {
     /// limits allow. Each part is `(table, keys, columns)`: the keys as the rows of a
     /// RecordBatch and the columns to read, or None for whole rows. Returns one entry per part:
     /// a list with a dict or None per key, or with `arrow` a RecordBatch with a row per key,
-    /// all null for a key without a row.
+    /// all null for a key without a row. `timeout` bounds the requests of the call together.
     #[pyo3(signature = (parts, arrow=false, timeout=None))]
     #[allow(clippy::type_complexity)]
     fn read<'py>(

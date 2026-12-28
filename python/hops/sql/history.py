@@ -36,7 +36,7 @@ from collections.abc import Sequence
 
 from hops.sql import filters, pushdown
 from hops.sql.dialect import ARRAY_ELEMENT, bare, clauses
-from hops.sql.literals import base_type
+from hops.sql.literals import base_type, decimal_precision_scale
 from hops.sql.model import (
     AGGREGATE,
     COLLECT,
@@ -98,6 +98,9 @@ BLOCKS = "hopsworks_tl_blk"
 _CUMULATIVE = "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
 # From the narrowest.
 _INTEGER_TYPES = ("tinyint", "smallint", "int", "bigint")
+_INTEGER_DIGITS = dict(zip(_INTEGER_TYPES, (3, 5, 10, 19)))
+# How many digits every number can have and stay itself.
+_FLOATING_DIGITS = {"float": 6, "double": 15}
 
 
 def is_windowed(node: ResolvedNode) -> bool:
@@ -162,10 +165,38 @@ def partitions_as_it_joins(label_type: str, history_type: str) -> bool:
     root on that equality and then puts the two columns in one, which it
     partitions by. A string is compared with a number as a number, so '1' and
     '01' match the events of one number and stay two values of the column:
-    each would get the events of both. A type that is not known is taken to
-    agree."""
+    each would get the events of both. A bigint and a double become doubles,
+    in which two labels that differ can be one value, which gets the events of
+    both. A type that is not known is taken to agree."""
     label, history = base_type(label_type), base_type(history_type)
-    return not label or not history or label == history or "string" not in (label, history)
+    if not label or not history or label == history != "decimal":
+        return True
+    if "string" in (label, history):
+        return False
+    first, second = _digits(label_type), _digits(history_type)
+    if first is None or second is None or {label, history} == {*_FLOATING_DIGITS}:
+        return True
+    whole, scale = max(first[0], second[0]), max(first[1], second[1])
+    for kind, digits in _FLOATING_DIGITS.items():
+        if kind in (label, history):
+            return whole + scale <= digits
+    return whole + scale <= 38
+
+
+def _digits(feature_type: str) -> tuple[int, int] | None:
+    """The digits a number has before and after the point: for a floating type
+    none, since it takes those of the other. None for a type that is no
+    number."""
+    kind = base_type(feature_type)
+    kind = "int" if kind == "integer" else kind
+    if kind in _INTEGER_DIGITS:
+        return _INTEGER_DIGITS[kind], 0
+    if kind in _FLOATING_DIGITS:
+        return 0, 0
+    if kind == "decimal":
+        precision, scale = decimal_precision_scale(feature_type)
+        return precision - scale, scale
+    return None
 
 
 class _Printer:

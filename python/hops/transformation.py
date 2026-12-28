@@ -638,6 +638,10 @@ class Transformations:
     def __len__(self) -> int:
         return len(self._on_demand) + len(self._model_dependent)
 
+    def runs(self, *, transform: bool, on_demand: bool) -> bool:
+        """Whether an online read with these arguments runs any function."""
+        return bool(on_demand and len(self._on_demand)) or bool(transform and len(self._serving))
+
     @property
     def request_parameters(self) -> tuple[str, ...]:
         """The inputs that an online read takes from the parameters of the
@@ -1174,7 +1178,8 @@ def compute_statistics(values: pa.Array | pa.ChunkedArray) -> dict[str, Any]:
 
     For numbers: `min`, `max`, `sum`, `mean` and `std_dev`, the sample
     standard deviation, which needs two values. Those of a decimal are
-    computed from its values as doubles. `percentiles` are the 99 values from
+    computed from its values as doubles, and the sum, the mean and the
+    deviation of integers without rounding any. `percentiles` are the 99 values from
     the first percentile to the 99th, interpolated linearly. `count`,
     `std_dev` and `percentiles` are those of the statistics Hopsworks computes
     with pandas.
@@ -1210,6 +1215,8 @@ def compute_statistics(values: pa.Array | pa.ChunkedArray) -> dict[str, Any]:
             "mean": pc.mean(numbers).as_py(),
             "std_dev": pc.stddev(numbers, ddof=1).as_py(),
         }
+        if pa.types.is_integer(kind) and count:
+            computed.update(_integer_moments(array, computed["min"]))
         for name, value in computed.items():
             if value is not None:
                 statistics[name] = value if isinstance(value, int) else float(value)
@@ -1230,6 +1237,27 @@ def compute_statistics(values: pa.Array | pa.ChunkedArray) -> dict[str, Any]:
                 for value, times in sorted(counted, key=lambda item: -item[1])
             ]
     return statistics
+
+
+def _integer_moments(array: pa.Array, lowest: int) -> dict[str, float | None]:
+    """Sum, mean and standard deviation without the rounding of each value to
+    a double: from the distances to the lowest value, summed in two halves of
+    32 bits so that no sum overflows."""
+    count = len(array) - array.null_count
+    if not pa.types.is_uint64(array.type):
+        array = array.cast(pa.int64())
+    # Modulo 2**64, which every distance is below.
+    distances = pc.subtract(
+        array.cast(pa.uint64(), safe=False), pa.scalar(lowest % 2**64, pa.uint64())
+    )
+    high = pc.sum(pc.shift_right(distances, pa.scalar(32, pa.uint64()))).as_py()
+    low = pc.sum(pc.bit_wise_and(distances, pa.scalar(2**32 - 1, pa.uint64()))).as_py()
+    total = lowest * count + (high << 32) + low
+    return {
+        "sum": float(total),
+        "mean": total / count,
+        "std_dev": pc.stddev(distances.cast(pa.float64(), safe=False), ddof=1).as_py(),
+    }
 
 
 def _is_string(kind: pa.DataType) -> bool:

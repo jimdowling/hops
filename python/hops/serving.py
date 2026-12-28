@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 from hops import errors
 from hops.sql import ronsql
-from hops.sql.literals import base_type, coerce_value, plain_value
+from hops.sql.literals import base_type, check_column_range, coerce_value, plain_value
 from hops.sql.model import (
     AGGREGATE,
     COLLECT,
@@ -118,7 +118,7 @@ def _at_once(calls: Sequence[Callable[[], Any]]) -> list[Any]:
 
 @dataclass(frozen=True)
 class KeySource:
-    """Where a read takes the value of one key column.
+    """Where a read takes the value of one key column, whose type is `type`.
 
     `entry` is the name the caller's entry gives it under. `follow` is the
     column of the root table's row that holds it when the entry does not, None
@@ -126,7 +126,7 @@ class KeySource:
     """
 
     column: str
-    type: str
+    type: ColumnType
     entry: str
     follow: str | None = None
 
@@ -140,7 +140,7 @@ class PointRead:
     key's, whether or not the row exists. `columns` are the columns to read,
     none of them a key column. A table that gives only key columns is not
     read. `follow` are the columns of the root table that other reads take
-    keys from.
+    keys from, whether or not they are among `columns`.
     """
 
     node_id: int
@@ -156,15 +156,27 @@ class PointRead:
         return (*(name for name, _ in self.key_outputs), *(name for name, _ in self.outputs))
 
     @cached_property
-    def _named_as_read(self) -> bool:
-        return not self.follow and all(name == column for name, column in self.outputs)
+    def _named_as_read(self) -> frozenset[str] | None:
+        """The columns of a row that is, as it is, the features read."""
+        if all(name == column for name, column in self.outputs):
+            return frozenset(self.columns)
+        return None
+
+    def passed_columns(self, passed: Mapping[str, Any]) -> dict[str, Any]:
+        """The columns of `follow` that `passed`, values of features by name,
+        gives."""
+        return {
+            column: passed[name]
+            for name, column in self.outputs
+            if column in self.follow and name in passed
+        }
 
     def fill(self, vector: dict[str, Any], key: Key, row: Mapping[str, Any]) -> None:
         """Puts the features of a row that was found into `vector`, which has
         None for each of them."""
         for name, position in self.key_outputs:
             vector[name] = key[position]
-        if self._named_as_read:
+        if row.keys() == self._named_as_read:
             vector.update(row)
         else:
             vector.update((name, row.get(column)) for name, column in self.outputs)
@@ -304,8 +316,6 @@ class _Deadline:
             if time.monotonic() < self._end:
                 raise
             raise self._expired() from error
-        # A request can take longer than it was given: a read by key of more
-        # bytes than one request holds is two, each with the same time.
         if time.monotonic() > self._end:
             raise self._expired()
         return answer
@@ -332,16 +342,23 @@ def _read_rows(
     return deadline.request(lambda left: connection._batch_read(operations, timeout=left))
 
 
-def _key_value(value: Any, feature_type: str) -> Any:
+def _key_value(value: Any, column_type: ColumnType) -> Any:
     """`value` in the one form that the values of a key column are compared
     in: 7 and "7" name one entity of a bigint key, and a time with a zone the
-    same instant as one in UTC without."""
+    same instant as one in UTC without. Raises `LiteralError` for a value the
+    column cannot hold."""
+    feature_type = column_type.feature_type
     if base_type(feature_type) == "binary":
         value = plain_value(value)
         if not isinstance(value, (bytes, bytearray)):
             raise errors.LiteralError(f"not a value of a binary column: {type(value).__name__}")
         return bytes(value)
-    return coerce_value(value, feature_type)
+    value = coerce_value(value, feature_type)
+    if column_type.kind == "integer":
+        # The feature type of a bigint unsigned is a decimal.
+        value = int(value)
+    check_column_range(value, column_type)
+    return value
 
 
 def _key(
@@ -364,7 +381,7 @@ def _key(
             # Without the value: it identifies an entity and an error message is logged.
             raise errors.EntryError(
                 f"the value of {origin} is a {type(value).__name__} that is not a value of a "
-                f"{source.type} column"
+                f"{source.type.feature_type} column"
             ) from None
     return tuple(key)
 
@@ -437,7 +454,9 @@ class ServingPlan:
         `passed` has for each entry the values of features that the caller
         gives. They replace what is read, and a feature that is passed is
         never missing. A table whose features are all passed for an entry is
-        not read for it and needs no key.
+        not read for it and needs no key. A table joined on a column of the
+        root that is passed is read by the passed value, unless the entry
+        gives its key.
 
         `timeout`, in seconds, bounds the requests of the call: each gets the
         time that is left, and `UnavailableError` is raised when none is or a
@@ -459,6 +478,11 @@ class ServingPlan:
         def given_whole(read: Read, at: int) -> bool:
             return all(name in passed[at] for name in read.features)
 
+        # The root's columns that other reads take keys from, as far as they are passed.
+        known: list[dict[str, Any]] = [{} for _ in given]
+        if passed and self.reads and isinstance(self.reads[0], PointRead):
+            known = [self.reads[0].passed_columns(each) for each in passed]
+
         for index, read in enumerate(self.reads):
             keys.append([])
             for at, values in enumerate(given):
@@ -469,7 +493,9 @@ class ServingPlan:
                     and not (
                         getattr(read, "follow", ())
                         and any(
-                            s.follow is not None and s.entry not in values
+                            s.follow is not None
+                            and s.entry not in values
+                            and s.follow not in known[at]
                             for other in self.reads
                             if not given_whole(other, at)
                             for s in other.keys
@@ -478,12 +504,17 @@ class ServingPlan:
                 ):
                     keys[index].append(None)
                     continue
-                key = _key(read.keys, values, None)
+                key = _key(read.keys, values, known[at] or None)
                 if key is None:
-                    absent = [s for s in read.keys if s.entry not in values]
+                    absent = [
+                        s for s in read.keys if s.entry not in values and s.follow not in known[at]
+                    ]
                     where = f" at {at}" if plural else ""
+                    if not absent:
+                        # Joined on a value that is passed as None: no row matches it.
+                        pass
                     # The root is the first read when another read follows it.
-                    if all(s.follow is not None for s in absent) and keys[0][at] is not None:
+                    elif all(s.follow is not None for s in absent) and keys[0][at] is not None:
                         later.setdefault(index, []).append(at)
                     elif len(absent) < len(read.keys):
                         # Ported from the check of composite keys in
@@ -513,7 +544,9 @@ class ServingPlan:
                 for at in deferred:
                     row = root_rows.get(keys[0][at])
                     if row is not None:
-                        keys[index][at] = _key(self.reads[index].keys, given[at], row)
+                        keys[index][at] = _key(
+                            self.reads[index].keys, given[at], {**row, **known[at]}
+                        )
                 second[index] = [keys[index][at] for at in deferred if keys[index][at] not in asked]
             for index, results in self._fetch(connection, second, now, deadline, False).items():
                 found[index].update(results)
@@ -567,7 +600,9 @@ class ServingPlan:
             if not isinstance(read, PointRead):
                 statements.extend((index, *each) for each in read.statements(distinct, now))
                 continue
-            columns = read.columns + read.follow if following else read.columns
+            columns = read.columns
+            if following:
+                columns = tuple(dict.fromkeys(columns + read.follow))
             if columns:
                 names = read.table.primary_key
                 for key in distinct:
@@ -658,9 +693,7 @@ def compile_plan(
     )
     if follow:
         if reads and reads[0].node_id == root.id:
-            first = reads[0]
-            extra = tuple(column for column in follow if column not in first.columns)
-            reads[0] = replace(first, follow=extra)
+            reads[0] = replace(reads[0], follow=follow)
         else:
             keys = _key_sources(root, key_of, False)
             reads.insert(0, PointRead(root.id, root.table, keys, (), (), (), follow))
@@ -697,7 +730,8 @@ def _key_sources(
                 "labels; the features joined under it cannot be read online"
             )
         follow = key.join_on if follows and key.required else None
-        sources.append(KeySource(column, key.type, key.required_serving_key, follow))
+        kind = node.table.schema.column(column).type
+        sources.append(KeySource(column, kind, key.required_serving_key, follow))
     return tuple(sources)
 
 
@@ -764,6 +798,19 @@ def _history_read(
             spec.order_by.name,
             spec.ascending,
         )
+    for output in own:
+        if output.kind != AGGREGATE:
+            continue
+        spec = node.aggregate.output(output.source)
+        if spec.function in ("min", "max") and not _exact_groups(
+            table.schema.column(spec.columns[0].name).type
+        ):
+            raise errors.UnservableError(
+                f"{output.source} of table {table.name} is the {spec.function} of a string whose "
+                "collation is not known to order by code point: RonSQL compares by the "
+                "collation and the offline engines by code point. Give the column a _0900_bin "
+                "collation, or leave the feature out of the view"
+            )
     grouped = None
     if len(keys) == 1 and _exact_groups(table.schema.column(keys[0].column).type):
         try:
@@ -896,7 +943,7 @@ def scan_rows(
         "ranges": [{"lower": bound, "upper": bound}],
     }
     rows = deadline.request(
-        lambda left: table.scan(columns, limit=limit, index=newest_first, timeout=left)
+        lambda left: connection._scan_rows(table, columns, limit, newest_first, left)
     )
     names = [feature.name for feature in features]
     return names, [{feature.name: row.get(feature.source) for feature in features} for row in rows]

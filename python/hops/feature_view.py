@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from hops import errors
@@ -522,8 +523,8 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
 
     def _claim_training_dataset(self) -> int:
         if self._registry is not None:
-            self._registered()
-            return self._registry.claim_training_dataset(self._name, self._version)
+            with self._locked() as registry:
+                return registry.claim_training_dataset(self._name, self._version)
         while True:
             version = max(list(self._datasets), default=0) + 1
             taken = TrainingDataset(self._name, version)
@@ -540,49 +541,60 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         if self._registry is None:
             self._datasets[dataset.version] = dataset
             return
-        self._registered()
-        self._registry.write_training_dataset(
-            self._name, self._version, dataset.version, dataset.to_dict()
-        )
+        document = dataset.to_dict()
+        with self._locked() as registry:
+            registry.write_training_dataset(self._name, self._version, dataset.version, document)
 
     def _forget_training_dataset(self, version: int) -> None:
         """Gives back the number of a version that was not made."""
         if self._registry is None:
             self._datasets.pop(version, None)
-        else:
-            self._registry.forget_training_dataset(self._name, self._version, version)
+            return
+        # The number is another view's when this one was replaced.
+        with contextlib.suppress(errors.FeatureViewError), self._locked() as registry:
+            registry.forget_training_dataset(self._name, self._version, version)
 
     def _delete_training_dataset(self, version: int) -> None:
         if self._registry is None:
             # Its number stays taken.
             self._datasets[version] = TrainingDataset(self._name, version)
         else:
-            self._registry.delete_training_dataset(self._name, self._version, version)
+            with self._locked() as registry:
+                registry.delete_training_dataset(self._name, self._version, version)
 
     # The view in the registry.
 
     def update(self) -> FeatureView:
         """Writes the description of the view, which can be set, to the
         registry of its connection."""
-        registry = self._in_registry("update")
-        document = {**self._registered(), "description": self._description}
-        registry.write_view(self._name, self._version, document)
+        self._in_registry("update")
+        with self._locked() as registry:
+            document = {**self._registered(), "description": self._description}
+            registry.write_view(self._name, self._version, document)
         return self
 
     def delete(self, force: bool = False) -> None:
         """Deletes the view from the registry of its connection, with its
         training dataset versions and their files."""
-        registry = self._in_registry("delete")
+        self._in_registry("delete")
         self.delete_all_training_datasets()
-        registry.delete_view(self._name, self._version)
+        with self._locked() as registry:
+            registry.delete_view(self._name, self._version)
 
-    def _in_registry(self, action: str) -> Registry:
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[Registry]:
+        """The registry, in which this view is and stays while the lock is
+        held. Raises `FeatureViewError` when it is not there any more."""
+        with self._registry.locked(self._name, self._version):
+            self._registered()
+            yield self._registry
+
+    def _in_registry(self, action: str) -> None:
         if self._registry is None:
             raise errors.FeatureViewError(
                 f"cannot {action} {self!r}: it is not kept in a registry. Give hops.connect one"
             )
         self._registered()
-        return self._registry
 
     def _registered(self) -> dict[str, Any]:
         """The document of this view in the registry. Another view can have

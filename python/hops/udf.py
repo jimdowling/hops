@@ -425,8 +425,9 @@ class Udf:
         made with exec, one that reads variables of an enclosing function, and
         one that uses a name of its module that is not imported there.
         """
+        # Not kept: the names the function reads can be bound to something else later.
         if self._source is None:
-            self._source = _extract_source(self._function, self._written)
+            return _extract_source(self._function, self._written)
         return self._source
 
     def to_dict(self) -> dict[str, Any]:

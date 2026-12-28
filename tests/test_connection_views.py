@@ -13,6 +13,7 @@ import pytest
 import hops
 from hops import errors, serving
 from hops.errors import FeatureViewError
+from hops.schema import Index, TableSchema
 from rest_standin import Standin
 
 
@@ -327,3 +328,26 @@ class TestTimeouts:
 
         with pytest.raises(hops.UnavailableError, match="no answer"):
             orders.scan(["id", "total"], timeout=0.1)
+
+
+def test_the_rows_of_one_table_are_read_with_the_connection_of_the_view(server):
+    other = Standin()
+    try:
+        orders = server.connection().table(
+            "events",
+            schema=TableSchema.declare(
+                "shop",
+                "events",
+                {"id": "int", "ts": "datetime", "n": "int"},
+                ["id", "ts"],
+                indexes=[Index("PRIMARY", ("id", "ts"), ordered=True, unique=True)],
+            ),
+            event_time="ts",
+        )
+        fv = hops.FeatureView("events", orders.select(["n"]), 1, connection=other.connection())
+        other.reply({"data": [{"n": 5}]})
+
+        assert fv.scan_vectors({"id": 1}, limit=1, return_type="list") == [{"n": 5}]
+        assert (len(other.requests), len(server.requests)) == (1, 0)
+    finally:
+        other.close()

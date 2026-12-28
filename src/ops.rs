@@ -21,7 +21,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::client::{Client, Failure, Method};
-use crate::convert::{self, Cells, Column, Encoder, Row, RowReader, json_string};
+use crate::convert::{self, Cells, Column, Encoder, Object, Row, RowReader, json_string};
 
 /// Further attempts of a read that could not connect.
 const READ_RETRIES: u32 = 2;
@@ -42,10 +42,13 @@ pub enum Error {
     Unavailable(String),
     /// A write was sent and no usable reply came: it may or may not have been applied.
     UnknownOutcome(String),
-    /// A write of several requests stopped at a later one, which the server did not take.
-    /// The rows of the requests before it are written, so the call cannot be sent again as
-    /// it is, whatever `status` says about the request that failed.
-    Partial { status: u16, message: String },
+    /// A write failed with a status that means "try again later", but rows of the call are
+    /// written or may be, so it cannot be sent again as it is. `failed` as in `Status`.
+    Partial {
+        status: u16,
+        message: String,
+        failed: Vec<(usize, u16)>,
+    },
     /// The caller's interrupt check stopped the wait for a reply. With `write`, to a write:
     /// it may or may not have been applied.
     Interrupted { write: bool },
@@ -316,7 +319,7 @@ impl Operations {
 #[derive(Deserialize)]
 struct BatchReply<'a> {
     #[serde(default, borrow)]
-    result: Vec<OperationReply<'a>>,
+    result: Vec<Object<OperationReply<'a>>>,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +327,10 @@ struct OperationReply<'a> {
     code: u16,
     #[serde(default, borrow)]
     body: Option<&'a RawValue>,
+    /// Why the operation failed, for another reason than that its row does not exist. An
+    /// older server gives none.
+    #[serde(default)]
+    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -433,7 +440,7 @@ impl Client {
         operations.body(0, false, &mut body)?;
         let path = path(&table.database, &table.name, "pk-read")?;
         match self.exchange(Method::Post, &path, &body, timeout, false) {
-            Ok(reply) => Ok(Some(parse::<RowReply>(&reply)?.data)),
+            Ok(reply) => Ok(Some(parse::<Object<RowReply>>(&reply)?.0.data)),
             // Another 404 than this one is about the table or a column, not about the row.
             Err(Error::Status {
                 status: 404,
@@ -446,7 +453,8 @@ impl Client {
 
     /// Reads rows by primary key, of one table or of several, in as few requests as the batch
     /// limits allow. Returns the rows of each part in the order of its keys, `None` where there
-    /// is no such row.
+    /// is no such row. `timeout` bounds the requests of the call together: each gets the time
+    /// that is left.
     pub fn batch_read(
         &self,
         parts: &[Read],
@@ -523,10 +531,21 @@ impl Client {
             .iter()
             .map(|read| Vec::with_capacity(read.keys.num_rows()))
             .collect();
+        // A value its column cannot hold is reported after what the server says is wrong.
+        let mut misfit = None;
+        let end = timeout.map(|timeout| Instant::now() + timeout);
         for range in self.requests(places.len(), shared.len(), &entry)? {
+            let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return Err(Error::Unavailable(format!(
+                    "no answer to a read of {} rows within {} seconds",
+                    places.len(),
+                    timeout.unwrap_or_default().as_secs_f64()
+                )));
+            }
             let body = request(range.clone(), &entry, &shared)?;
-            let reply = self.exchange(Method::Post, "/batch", &body, timeout, false)?;
-            let results = parse::<BatchReply>(&reply)?.result;
+            let reply = self.exchange(Method::Post, "/batch", &body, left, false)?;
+            let results = parse::<Object<BatchReply>>(&reply)?.0.result;
             if results.len() != range.len() {
                 return Err(unreadable(format!(
                     "{} results for {} reads",
@@ -534,16 +553,26 @@ impl Client {
                     range.len()
                 )));
             }
-            for (at, result) in range.zip(results) {
+            for (at, Object(result)) in range.zip(results) {
                 let part = places[at].0;
                 let body = result.body.map_or("null", RawValue::get);
-                let row = match result.code {
-                    200 => Some(row(part, body)?),
-                    404 => None,
-                    status => {
+                let row = match (result.code, result.message) {
+                    (200, _) => match row(part, body) {
+                        Ok(row) => Some(row),
+                        Err(Error::Invalid(reason)) => {
+                            misfit.get_or_insert(reason);
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    },
+                    (404, None) => None,
+                    (status, message) => {
                         return Err(Error::Status {
                             status,
-                            message: parse::<Value>(body.as_bytes())?.to_string(),
+                            message: match message {
+                                Some(message) => message,
+                                None => parse::<Value>(body.as_bytes())?.to_string(),
+                            },
                             failed: Vec::new(),
                         });
                     }
@@ -551,7 +580,10 @@ impl Client {
                 rows[part].push(row);
             }
         }
-        Ok(rows)
+        match misfit {
+            Some(reason) => Err(Error::Invalid(reason)),
+            None => Ok(rows),
+        }
     }
 
     /// Scans a table. `body` is the JSON of the scan request: its limit, and optionally its
@@ -564,7 +596,7 @@ impl Client {
     ) -> Result<Vec<Row>, Error> {
         let path = path(&table.database, &table.name, "scan")?;
         let reply = self.exchange(Method::Post, &path, body, timeout, false)?;
-        Ok(parse::<RowsReply>(&reply)?.data)
+        Ok(parse::<Object<RowsReply>>(&reply)?.0.data)
     }
 
     /// Runs one RonSQL statement, a SELECT, in `database` and returns its rows.
@@ -591,7 +623,7 @@ impl Client {
             timeout,
             false,
         )?;
-        Ok(parse::<RowsReply>(&reply)?.data)
+        Ok(parse::<Object<RowsReply>>(&reply)?.0.data)
     }
 
     /// Sends `count` write or delete operations and reads each row's own status from the
@@ -615,8 +647,8 @@ impl Client {
                 let message = format!("the server's reply to a write cannot be read: {reason}");
                 in_request(Error::UnknownOutcome(message), &range, count)
             };
-            let results = match serde_json::from_slice::<BatchReply>(&reply) {
-                Ok(reply) => reply.result,
+            let results = match serde_json::from_slice::<Object<BatchReply>>(&reply) {
+                Ok(reply) => reply.0.result,
                 Err(error) => return Err(unknown(error.to_string())),
             };
             if results.len() != range.len() {
@@ -629,17 +661,28 @@ impl Client {
             let failed: Vec<(usize, u16)> = results
                 .iter()
                 .enumerate()
-                .filter(|(_, result)| result.code != 200)
-                .map(|(at, result)| (range.start + at, result.code))
+                .filter(|(_, result)| result.0.code != 200)
+                .map(|(at, result)| (range.start + at, result.0.code))
                 .collect();
             if let Some(&(first, status)) = failed.first() {
+                let mut message = format!(
+                    "{} of {count} rows failed, the first at position {first}; the other rows \
+                     of the request were written",
+                    failed.len()
+                );
+                if let Some(reason) = &results[first - range.start].0.message {
+                    message = format!("{message}: {reason}");
+                }
+                if later(status) && failed.len() < range.end {
+                    return Err(Error::Partial {
+                        status,
+                        message,
+                        failed,
+                    });
+                }
                 return Err(Error::Status {
                     status,
-                    message: format!(
-                        "{} of {count} rows failed, the first at position {first}; the other \
-                         rows of the request were written",
-                        failed.len()
-                    ),
+                    message,
                     failed,
                 });
             }
@@ -749,9 +792,32 @@ fn request(
     Ok(body)
 }
 
+/// The statuses that mean "try again later".
+fn later(status: u16) -> bool {
+    matches!(status, 429 | 503 | 504)
+}
+
 /// Says which rows the failed request of a larger write held, and what went before it. A
-/// failure that would mean "send it again later" means that only for the first request.
+/// failure that would mean "send it again later" means that only when nothing was written: a
+/// request that never went out as the first, or one row that the server refused. The server
+/// writes each row of a request on its own, and answers for the whole request when one of
+/// them runs into a limit.
 fn in_request(error: Error, range: &Range<usize>, count: usize) -> Error {
+    let error = match error {
+        Error::Status {
+            status,
+            message,
+            failed,
+        } if later(status) && (range.start > 0 || range.len() > 1) => Error::Partial {
+            status,
+            message: match range.len() {
+                1 => message,
+                _ => format!("{message}; rows of the request may have been written"),
+            },
+            failed,
+        },
+        other => other,
+    };
     if range.len() == count {
         return error;
     }
@@ -762,21 +828,22 @@ fn in_request(error: Error, range: &Range<usize>, count: usize) -> Error {
         range.end - 1,
         range.start
     );
-    let later = range.start > 0;
     match error {
         Error::UnknownOutcome(message) => Error::UnknownOutcome(message + &place),
-        Error::Unavailable(message) if later => Error::Partial {
+        Error::Unavailable(message) if range.start > 0 => Error::Partial {
             status: 0,
             message: message + &place,
+            failed: Vec::new(),
         },
         Error::Unavailable(message) => Error::Unavailable(message + &place),
-        Error::Status {
-            status: status @ (429 | 503 | 504),
+        Error::Partial {
+            status,
             message,
-            ..
-        } if later => Error::Partial {
+            failed,
+        } => Error::Partial {
             status,
             message: message + &place,
+            failed,
         },
         Error::Status {
             status,
@@ -1413,6 +1480,7 @@ mod tests {
             Err(Error::Partial {
                 status: 503,
                 message,
+                ..
             }) => assert!(
                 message.contains("the 1 rows before it were sent and answered"),
                 "{message}"
@@ -1434,6 +1502,94 @@ mod tests {
         );
         let first = in_request(Error::Unavailable("refused".to_string()), &(0..1), 2);
         assert!(matches!(first, Error::Unavailable(_)), "{first:?}");
+    }
+
+    #[test]
+    fn a_busy_server_in_the_middle_of_a_request_is_a_partial_write() {
+        // Two rows are written and one is not, and then the reply as a whole is a refusal,
+        // which can come after rows of the request are written.
+        let server = Server::start(vec![
+            written(&[200, 429, 200]),
+            Reply::Status(429, "busy".to_string()),
+            written(&[429, 429, 429]),
+        ]);
+        let client = server.client();
+        let rows = batch(vec![("id", ids(0..3)), ("total", ids(0..3))]);
+        let write = || {
+            client
+                .write(&orders(), Write::Append, &rows, &key(), false, None)
+                .unwrap_err()
+        };
+        match write() {
+            Error::Partial { status, failed, .. } => {
+                assert_eq!((status, failed), (429, vec![(1, 429)]))
+            }
+            other => panic!("{other:?}"),
+        }
+        let whole = write();
+        assert!(
+            matches!(whole, Error::Partial { status: 429, .. }),
+            "{whole:?}"
+        );
+        let none = write();
+        assert!(
+            matches!(none, Error::Status { status: 429, .. }),
+            "{none:?}"
+        );
+    }
+
+    #[test]
+    fn an_operation_that_failed_says_why() {
+        let missing = json!({"code": 404, "message": "no column 'x'", "body": {"data": {}}});
+        let reply = json!({"result": [missing]}).to_string();
+        let server = Server::start(vec![ok(&reply), ok(&reply)]);
+        let client = server.client();
+        let keys = batch(vec![("id", ids(1..2))]);
+        let parts = [Read {
+            table: &orders(),
+            keys: &keys,
+            columns: None,
+        }];
+        let status = |message: &str, failed: Vec<(usize, u16)>| Error::Status {
+            status: 404,
+            message: message.to_string(),
+            failed,
+        };
+        assert_eq!(
+            client.batch_read(&parts, None).unwrap_err(),
+            status("no column 'x'", vec![])
+        );
+        let rows = batch(vec![("id", ids(1..2)), ("total", ids(1..2))]);
+        assert_eq!(
+            client
+                .write(&orders(), Write::Update, &rows, &key(), false, None)
+                .unwrap_err(),
+            status(
+                "1 of 1 rows failed, the first at position 0; the other rows of the request were \
+                 written: no column 'x'",
+                vec![(0, 404)]
+            )
+        );
+    }
+
+    #[test]
+    fn a_reply_that_is_an_array_where_an_object_belongs_is_malformed() {
+        let server = Server::start(vec![ok("[[]]"), ok("{\"result\": [[200, null, null]]}")]);
+        let client = server.client();
+        let keys = batch(vec![("id", ids(1..2))]);
+        let parts = [Read {
+            table: &orders(),
+            keys: &keys,
+            columns: None,
+        }];
+        for _ in 0..2 {
+            let error = client.batch_read(&parts, None).unwrap_err();
+            assert!(
+                !matches!(error, Error::Invalid(_) | Error::Unavailable(_)),
+                "{error:?}"
+            );
+        }
+        assert!(serde_json::from_str::<Object<RowReply>>("[{\"id\": 1}]").is_err());
     }
 
     #[test]

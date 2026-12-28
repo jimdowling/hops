@@ -5,6 +5,7 @@ training data."""
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -189,6 +190,9 @@ class FeatureViewOffline:
             kwargs.get("primary_keys", primary_key),
             event_time,
             helpers if inference_helper_columns or not transformed else (),
+        )
+        extras = replace(
+            extras, names=tuple(name for name in extras.names if name not in self.labels)
         )
         functions = self._bound_functions(batch=True) if transformed else self._transformations
         names = self._read_names(labels=False, transformed=transformed)
@@ -564,7 +568,8 @@ class FeatureViewOffline:
     ) -> None:
         """Writes the files of a version again, from the snapshots it was read
         at and with the statistics it was fitted with. For the same values the
-        `transformation_context` has to be that of the first time."""
+        `transformation_context` has to be that of the first time. When the
+        files before cannot be deleted afterwards, a warning names them."""
         self._refuse_training(
             "recreate_training_dataset", spine, spine_df, None, None, statistics_config
         )
@@ -583,8 +588,16 @@ class FeatureViewOffline:
         except BaseException:
             training_dataset.delete_files(written)
             raise
-        training_dataset.delete_files(dataset)
         self.update_last_accessed_training_dataset(dataset.version)
+        try:
+            training_dataset.delete_files(dataset)
+        except (OSError, pa.ArrowException) as error:
+            warnings.warn(
+                f"training dataset version {dataset.version} is written again, and its files "
+                f"before that could not all be deleted: {error}. They are not used any more: "
+                f"{sorted(dataset.files.values())}",
+                stacklevel=2,
+            )
 
     # Reading a version again.
 
@@ -876,17 +889,17 @@ class FeatureViewOffline:
         )
 
     def _event_times(self, unnamed: bool = False) -> list[ResolvedFeature]:
+        return self._named(self._event_time_columns(), unnamed)
+
+    def _event_time_columns(self) -> list[tuple[Any, str]]:
         # A table that is folded has no one event time per row, but for a root
         # whose every row is one event.
-        return self._named(
-            [
-                (node, node.event_time.name)
-                for node in self.resolved.nodes
-                if node.event_time is not None
-                and (not node.is_history or (node.is_root and self.resolved.point_in_time))
-            ],
-            unnamed,
-        )
+        return [
+            (node, node.event_time.name)
+            for node in self.resolved.nodes
+            if node.event_time is not None
+            and (not node.is_history or (node.is_root and self.resolved.point_in_time))
+        ]
 
     def _named(self, columns: Sequence[tuple[Any, str]], unnamed: bool) -> list[ResolvedFeature]:
         known = {
@@ -979,7 +992,15 @@ class FeatureViewOffline:
         """The rows of each split before transformation, or of all without
         splits. A dataset that was not read before gets the snapshots and the
         instant of this read; all splits are read at the same."""
+        if self.resolved.limit is not None:
+            raise errors.FeatureViewError(
+                f"the query of feature view {self.name} has a limit, and which rows it keeps is "
+                "not the same in two reads, so a training dataset version could not be read "
+                "again: leave the limit out and bound the rows by a filter or by event time"
+            )
         names = self._read_names(labels=True, transformed=True)
+        random_split = bool(dataset.splits) and not dataset.time_splits
+        hidden = self._row_identity() if random_split else ()
         if dataset.read_at is None:
             dataset = replace(dataset, read_at=training_dataset.now())
         ranges = [(dataset.event_start_time, dataset.event_end_time)]
@@ -991,7 +1012,11 @@ class FeatureViewOffline:
                 self._read_offline(
                     offline,
                     names,
-                    extras,
+                    replace(
+                        extras,
+                        names=(*extras.names, *(each.name for each in hidden)),
+                        added=(*extras.added, *hidden),
+                    ),
                     start_time=start_time,
                     end_time=end_time,
                     extra_filter=dataset.extra_filter,
@@ -1001,16 +1026,28 @@ class FeatureViewOffline:
             )
             if dataset.snapshots is None:
                 dataset = replace(dataset, snapshots=offline.snapshots)
-        if dataset.splits and not dataset.time_splits:
+        if random_split:
             if dataset.seed is None:
                 dataset = replace(dataset, seed=training_dataset.new_seed())
             parts = training_dataset.random_parts(
                 parts[0],
                 [split.percentage for split in dataset.splits[1:]],
                 dataset.seed,
-                names,
+                [*names, *(each.name for each in hidden)],
             )
+            parts = [part.drop_columns([each.name for each in hidden]) for part in parts]
         return parts, dataset
+
+    def _row_identity(self) -> list[ResolvedFeature]:
+        """The keys and event times of every table, under names of their own:
+        what tells two rows with the same features apart, whatever a read asks
+        for."""
+        columns = [(node, name) for node in self.resolved.nodes for name in node.entity_key]
+        columns += self._event_time_columns()
+        return [
+            ResolvedFeature(f"__hops_row_{at}", name, node.column(name).type, node.id, COLUMN)
+            for at, (node, name) in enumerate(columns)
+        ]
 
     def _training_functions(
         self, dataset: TrainingDataset, train: pa.Table, context: Mapping[str, Any] | None

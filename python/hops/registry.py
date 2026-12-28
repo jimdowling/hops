@@ -9,7 +9,9 @@ transformation functions, by name and version.
 
 A version is taken by creating its directory or its file, which only one
 writer can do, and a document is published by a rename, so a reader finds
-whole documents only. Loading a view or a function runs the code its document
+whole documents only. A program that changes or deletes a view that exists
+holds the lock of `<registry>/feature_views/<name>/.<version>.lock` while it
+checks that the view is still the one it knows and makes the change. Loading a view or a function runs the code its document
 holds: whoever can write to the directory can run code in every program that
 reads from it.
 """
@@ -17,11 +19,13 @@ reads from it.
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
 import json
 import os
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from hops import errors
@@ -89,6 +93,22 @@ class Registry:
 
     def view_directory(self, name: str, version: int) -> str:
         return os.path.join(self._directory(VIEWS, name), str(version))
+
+    @contextlib.contextmanager
+    def locked(self, name: str, version: int) -> Iterator[None]:
+        """Keeps other programs and threads that take the lock of a view
+        version from it. Not to be taken twice by one thread. The file is
+        beside the view's directory, which can be deleted and made again, and
+        stays. On a file system without locks nothing is held."""
+        directory = self._directory(VIEWS, name)
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, f".{version}.lock"), "a") as file:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX)
+            except OSError as error:
+                if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.ENOLCK):
+                    raise
+            yield
 
     def claim_view(self, name: str, version: int | None) -> int:
         """Takes a version of a view, the next one for None. Raises

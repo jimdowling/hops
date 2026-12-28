@@ -651,6 +651,27 @@ class TestSource:
         with pytest.raises(TransformationError, match=r"fixed uses \['shown'\] of the module"):
             _ = module.fixed.source
 
+    def test_a_name_that_is_bound_again_after_a_save_is_saved_as_it_is_bound(
+        self, tmp_path, forget_modules
+    ):
+        text = (
+            "import math\n"
+            "from math import floor as round_value\n"
+            "from hops import udf\n"
+            "\n"
+            "\n"
+            "@udf(int, mode='python')\n"
+            "def rounded(x):\n"
+            "    return round_value(x)\n"
+        )
+        module = module_from(tmp_path, "rebound_udfs", text)
+        assert Udf.from_dict(module.rounded.to_dict()).execute(1.25) == 1
+
+        module.round_value = module.math.ceil
+
+        assert module.rounded.execute(1.25) == 2
+        assert Udf.from_dict(module.rounded.to_dict()).execute(1.25) == 2
+
     def test_a_relative_import_is_written_out(self, tmp_path, forget_modules):
         module_from(
             tmp_path,

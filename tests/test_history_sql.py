@@ -1567,8 +1567,44 @@ class TestRefused:
         # Without a window the join decides, in either form.
         for dialect in (DUCKDB, RANK_FORM):
             assert "hopsworks_label" not in generate(resolve(joined(payments)), dialect, LAKE)
+        # A bigint and a double are compared as doubles, in which two labels can be one.
+        lossy = table(
+            "shop",
+            "payments",
+            {"user_id": "double", "ts": "datetime(6)", "amount": "int", "fee": "int", "tip": "int"},
+            ["user_id", "ts"],
+            "ts",
+        )
+        with pytest.raises(QueryError, match="holds every value of both exactly"):
+            generate(resolve(aggregated(lossy, window=60)), "duckdb", LAKE)
         # Two numbers of different widths are one value in either place.
         generate(resolve(aggregated(narrow, window=60)), "duckdb", LAKE)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "agree"),
+    [
+        ("bigint", "double", False),
+        ("int", "double", True),
+        ("int", "float", False),
+        ("smallint", "float", True),
+        ("float", "double", True),
+        ("double", "double", True),
+        ("bigint", "decimal(20,0)", True),
+        ("bigint", "decimal(38,20)", False),
+        ("decimal(10,2)", "double", True),
+        ("decimal(20,0)", "double", False),
+        ("decimal(38,0)", "decimal(38,0)", True),
+        ("decimal(38,0)", "decimal(38,10)", False),
+        ("date", "timestamp", True),
+        ("string", "string", True),
+        ("string", "int", False),
+        ("", "double", True),
+    ],
+)
+def test_which_key_types_have_one_that_holds_both(first, second, agree):
+    assert history.partitions_as_it_joins(first, second) is agree
+    assert history.partitions_as_it_joins(second, first) is agree
 
 
 class TestFeatureView:

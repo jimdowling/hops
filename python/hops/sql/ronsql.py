@@ -161,6 +161,52 @@ def _check_readable(node: ResolvedNode, columns: Iterable[str]) -> None:
             )
 
 
+def _check_not_year(node: ResolvedNode, output: AggregateOutput) -> None:
+    if output.function in ("min", "max", "count"):
+        return
+    for column in output.columns:
+        if node.table.schema.column(column.name).type.kind == "year":
+            raise errors.UnservableError(
+                f"{output.name} of table {node.table.name} is the {output.function} of the YEAR "
+                f"column {column.name}: RonSQL gives the min, the max and the count of one only"
+            )
+
+
+def _linked(column_type: ColumnType) -> tuple[Any, ...] | None:
+    """What has to be the same in two columns that a RonSQL join links: it
+    converts no value. None for a type the schema does not know enough of."""
+    if column_type.kind == "other":
+        return None
+    if column_type.kind == "boolean":
+        column_type = ColumnType("integer", bits=8)
+    return (
+        column_type.kind,
+        column_type.bits,
+        column_type.unsigned,
+        column_type.precision,
+        column_type.scale,
+        column_type.length,
+    )
+
+
+def _check_linked(parent: ResolvedNode, node: ResolvedNode, join: ResolvedJoin) -> None:
+    for pair in join.on:
+        left = parent.table.schema.column(pair.left.name).type
+        right = node.table.schema.column(pair.right.name).type
+        first, second = _linked(left), _linked(right)
+        same = first is None or second is None or first == second
+        for name in ("charset", "collation"):
+            # Empty in a declared schema.
+            given = {getattr(left, name).lower(), getattr(right, name).lower()} - {""}
+            same = same and len(given) < 2
+        if not same:
+            raise errors.UnservableError(
+                f"table {node.table.name} is joined under table {parent.table.name} on "
+                f"{pair.right.name}, whose type is not that of {pair.left.name}: RonSQL joins "
+                "columns of the same type, length and collation only"
+            )
+
+
 def _key_slot(node: ResolvedNode, column: str, role: str = KEY) -> Slot:
     kind = node.column(column).type
     if base_type(kind) not in _KEY_TYPES:
@@ -282,6 +328,8 @@ def aggregate_statement(node: ResolvedNode, *, grouped: bool = False) -> Templat
         raise ValueError(f"table {node.table.name} is not aggregated")
     _check_history_key(node)
     _check_readable(node, (column.name for output in spec.outputs for column in output.columns))
+    for output in spec.outputs:
+        _check_not_year(node, output)
     keys = node.entity_key
     if grouped and len(keys) != 1:
         raise errors.GroupedStatementError(
@@ -419,6 +467,7 @@ def chain_statements(
                 f"the join of table {table} under table {root.table.name} is not on the "
                 f"whole primary key of {table} ({', '.join(node.table.primary_key)})"
             )
+        _check_linked(parents[node.id][0], node, join)
         _check_readable(node, (o.source for o in node.outputs if o.name in served))
         if grouped and any(o.name == key[0] for o in node.outputs if o.name in served):
             raise errors.GroupedStatementError(

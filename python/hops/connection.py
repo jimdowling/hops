@@ -8,7 +8,6 @@ import copy
 import importlib
 import json
 import os
-import time
 import uuid
 import warnings
 from collections.abc import Mapping, Sequence
@@ -16,14 +15,13 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
-from hops._table_io import _arrow, column_spec
+from hops._table_io import _arrow, column_spec, scan_body
 from hops._unsupported import refuse
 from hops.errors import (
     AuthError,
     FeatureViewError,
     NotSupportedError,
     RonDBError,
-    UnavailableError,
     warn_version,
 )
 from hops.registry import Registry
@@ -286,26 +284,6 @@ class Connection:
         and UnavailableError is raised when none is. Without it, each request has the
         connection's timeout.
         """
-        if timeout is None:
-            return self._read_rows(operations, None)
-        end = time.monotonic() + timeout
-        rows: list[dict[str, Any] | None] = []
-        # One request at a time, since the native core gives every request of a call the
-        # same time.
-        for start in range(0, len(operations), self._batch_size):
-            left = end - time.monotonic()
-            if left <= 0:
-                raise UnavailableError(
-                    0, f"no answer to a read of {len(operations)} rows within {timeout:g} seconds"
-                )
-            rows.extend(self._read_rows(operations[start : start + self._batch_size], left))
-        return rows
-
-    def _read_rows(
-        self,
-        operations: Sequence[tuple[Table, Mapping[str, Any], Sequence[str] | None]],
-        timeout: float | None,
-    ) -> list[dict[str, Any] | None]:
         groups: dict[tuple[int, tuple[str, ...] | None], tuple[Table, list[int], list]] = {}
         for position, (table, key, columns) in enumerate(operations):
             wanted = None if columns is None else tuple(columns)
@@ -328,6 +306,18 @@ class Connection:
             for position, row in zip(positions, part):
                 rows[position] = row
         return rows
+
+    def _scan_rows(
+        self,
+        table: Table,
+        columns: Sequence[str],
+        limit: int,
+        index: Mapping[str, Any],
+        timeout: float | None,
+    ) -> list[dict[str, Any]]:
+        """`Table.scan` through this connection, whichever one `table` has."""
+        body = scan_body(columns, limit, None, index)
+        return self._rest.scan(table._handle(self._native), body, list(columns), False, timeout)
 
     # Feature views: the methods of the feature store of Hopsworks.
 

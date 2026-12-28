@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Write as _;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -30,6 +31,7 @@ use arrow::datatypes::{
 };
 use base64::Engine as _;
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+use serde::de::value::MapAccessDeserializer;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -989,7 +991,7 @@ impl<'k> RowReader<'k> {
             #[serde(borrow)]
             data: Fields<'a>,
         }
-        let fields = serde_json::from_str::<Body>(body).ok()?.data.0;
+        let fields = serde_json::from_str::<Object<Body>>(body).ok()?.0.data.0;
         let mut cells = Vec::with_capacity(fields.len());
         for (at, (name, value)) in fields.into_iter().enumerate() {
             if self.seen.get(at).is_none_or(|(known, _)| *known != name) {
@@ -1000,6 +1002,29 @@ impl<'k> RowReader<'k> {
             cells.push((name.into_owned(), cell(self.seen[at].1, value.get())?));
         }
         Some(cells)
+    }
+}
+
+/// A `T` read from a JSON object only: a derived struct also takes an array of its fields.
+pub struct Object<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Members<T> {
+            type Value = T;
+
+            fn expecting(&self, out: &mut fmt::Formatter) -> fmt::Result {
+                out.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer
+            .deserialize_map(Members(PhantomData))
+            .map(Object)
     }
 }
 
@@ -1154,7 +1179,24 @@ fn inferred(cells: &[Cell]) -> Result<DataType, String> {
     })
 }
 
+/// Fails for more bytes than the 32-bit offsets of one Arrow string or binary array address.
+fn check_bytes(lengths: impl Iterator<Item = usize>) -> Result<(), String> {
+    let bytes: usize = lengths.sum();
+    match i32::try_from(bytes) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!(
+            "its values have {bytes} bytes, more than one Arrow array holds: read fewer rows at \
+             a time"
+        )),
+    }
+}
+
 fn array(data_type: &DataType, cells: Vec<Cell>) -> Result<ArrayRef, String> {
+    check_bytes(cells.iter().map(|cell| match cell {
+        Cell::Text(text) => text.len(),
+        Cell::Bytes(bytes) => bytes.len(),
+        _ => 0,
+    }))?;
     let misplaced = |cell: &Cell| format!("{cell:?} does not fit Arrow {data_type}");
     Ok(match data_type {
         DataType::Null => Arc::new(NullArray::new(cells.len())),
@@ -1943,6 +1985,14 @@ mod tests {
         );
         assert_eq!(decode(None, json!(true)).unwrap(), Cell::Bool(true));
         assert_eq!(decode(None, json!([1])).unwrap(), Cell::Json(json!([1])));
+    }
+
+    #[test]
+    fn more_bytes_than_an_arrow_array_addresses_are_refused() {
+        let most = i32::MAX as usize;
+        assert_eq!(check_bytes([most - 1, 1].into_iter()), Ok(()));
+        let error = check_bytes([most, 1].into_iter()).unwrap_err();
+        assert!(error.contains("read fewer rows"), "{error}");
     }
 
     fn row(text: &str) -> Option<Row> {

@@ -59,8 +59,9 @@ def statement(ctx: Context) -> str:
 
     Raises `hops.errors.QueryError` for a joined table without event time, for
     a filter of a joined table that reads another table's columns, and for an
-    aggregate with a window or a time-to-live joined on a string to a column
-    that is none, or the other way round.
+    aggregate with a window or a time-to-live joined on two columns without a
+    type that holds the values of both, as a string and a number or a bigint
+    and a double.
     """
     check(ctx.query)
     return rank_statement(ctx) if takes_rank_form(ctx.query, ctx.dialect) else asof_statement(ctx)
@@ -108,7 +109,8 @@ def check(query: ResolvedQuery) -> None:
                     f"or a time-to-live, is joined on '{key.right.name}' of type "
                     f"{key.right.type} to '{key.left.name}' of type {key.left.type}; a "
                     "point-in-time read computes it per value of the key and needs the two "
-                    "columns to be both strings or both not"
+                    "columns to be both strings or both not, and a type that holds every "
+                    "value of both exactly, which a bigint and a double do not have"
                 )
 
 

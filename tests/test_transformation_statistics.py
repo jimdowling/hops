@@ -158,6 +158,28 @@ class TestComputeStatistics:
         assert (statistics["min"], statistics["max"]) == (2**62 + 1, 2**62 + 3)
         assert statistics["mean"] == float(2**62)
 
+    @pytest.mark.parametrize(
+        ("values", "total", "mean", "deviation"),
+        [
+            ([2**53 + 1, -(2**53)], 1.0, 0.5, 2**53 * 2**0.5),
+            ([2**53, 2**53 + 1], 2.0**54 + 1, 2.0**53, 0.5**0.5),
+            ([-(2**63), 2**63 - 1, None], -1.0, -0.5, 2**64 * 0.5**0.5),
+        ],
+    )
+    def test_integers_are_added_exactly(self, values, total, mean, deviation):
+        statistics = compute_statistics(pa.array(values, pa.int64()))
+
+        assert (statistics["sum"], statistics["mean"]) == (total, mean)
+        assert statistics["std_dev"] == pytest.approx(deviation)
+
+    def test_unsigned_and_narrow_integers_are_added_exactly(self):
+        top = 2**64 - 1
+        wide = compute_statistics(pa.array([top, top - 2], pa.uint64()))
+        narrow = compute_statistics(pa.array([-128, 127, 127], pa.int8()))
+
+        assert (wide["sum"], wide["std_dev"]) == (float(2 * top - 2), pytest.approx(2**0.5))
+        assert (narrow["sum"], narrow["mean"]) == (126.0, 42.0)
+
     def test_more_distinct_values_than_are_listed(self):
         at_the_limit = compute_statistics(pa.array(range(MAX_DISTINCT_VALUES)))
         above = compute_statistics(pa.array([str(n) for n in range(MAX_DISTINCT_VALUES + 1)]))

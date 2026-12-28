@@ -23,7 +23,7 @@ from hops.sql.model import (
     flatten,
 )
 from hops.sql.naming import Naming
-from hops.sql.source import Context
+from hops.sql.source import Context, check_text_key
 
 _EPOCH = datetime(1970, 1, 1)
 _MILLISECOND = timedelta(milliseconds=1)
@@ -63,7 +63,8 @@ def generate(
     Raises `hops.errors.QueryError` for a name that is not a feature, an
     event time bound on a root without event time, a table the naming does not
     know or that is a ring buffer, the point-in-time shapes `hops.sql.pit`
-    refuses, an output of a collect or an aggregate that has the name of a
+    refuses, a string key whose collation the engines do not have (see
+    `hops.sql.source.check_text_key`), an output of a collect or an aggregate that has the name of a
     key column of its table, and a filter that reads columns of another
     table that is collected or aggregated.
     """
@@ -71,6 +72,7 @@ def generate(
     if features is not None:
         query = _project(query, features)
     _check_history_relations(query)
+    _check_text_keys(query)
     history_start = None
     if start_time is not None:
         start = _event_time_bound(query, "GREATER_THAN_OR_EQUAL", start_time)
@@ -135,6 +137,18 @@ def _check_history_relations(query: ResolvedQuery) -> None:
                     "aggregated before the filter applies. Move the filter onto that table's "
                     "own query"
                 )
+
+
+def _check_text_keys(query: ResolvedQuery) -> None:
+    """Refuses the strings the statement groups by or joins on that RonDB
+    compares otherwise than the engines."""
+    for node in query.nodes:
+        for name in node.entity_key if node.is_history else ():
+            check_text_key(node.table, name)
+        for join in node.joins:
+            for key in join.on:
+                check_text_key(node.table, key.left.name)
+                check_text_key(join.right.table, key.right.name)
 
 
 def _project(query: ResolvedQuery, names: Collection[str]) -> ResolvedQuery:

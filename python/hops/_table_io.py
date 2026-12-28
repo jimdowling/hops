@@ -56,10 +56,11 @@ class TableIO:
     exists in an insert fails its request as a whole, with an empty `failed`. A row that
     cannot be sent raises ValueError before anything is sent.
 
-    UnavailableError means that nothing of the call was written. When the server cannot be
-    reached or turns a request away after earlier requests of the call were written, the
-    error is a plain RonDBError that says how many rows went before: sending the whole call
-    again would write those twice. UnknownOutcomeError is also raised for a reply to a write
+    UnavailableError means that nothing of the call was written. When rows of the call are
+    written or may be, the same failure is a plain RonDBError with that status: when earlier
+    requests of the call were answered, when some rows of a request are written, or when the
+    server turns away a request of several rows, which it may do at any of them. Sending the
+    whole call again would write those rows twice. UnknownOutcomeError is also raised for a reply to a write
     that does not say what became of each row.
     """
 
@@ -155,14 +156,7 @@ class TableIO:
         in seconds, bounds the request in place of the connection's timeout."""
         _check(return_type)
         client, handle = self._io()
-        body: dict[str, Any] = {"limit": limit}
-        if columns is not None:
-            body["readColumns"] = [{"column": column} for column in columns]
-        if filters is not None:
-            body["filters"] = filters
-        if index is not None:
-            body["index"] = index
-        text = json.dumps(body, default=_json_value)
+        text = scan_body(columns, limit, filters, index)
         if return_type == "rows":
             return client.scan(handle, text, _names(columns), False, timeout)
         found = client.scan(handle, text, _names(columns), True, timeout)
@@ -210,6 +204,23 @@ class TableIO:
         return _each(
             batches, lambda batch: client.write(handle, operation, batch, key, null_is_error)
         )
+
+
+def scan_body(
+    columns: Sequence[str] | None,
+    limit: int,
+    filters: Mapping[str, Any] | None,
+    index: Mapping[str, Any] | None,
+) -> str:
+    """The body of a scan request."""
+    body: dict[str, Any] = {"limit": limit}
+    if columns is not None:
+        body["readColumns"] = [{"column": column} for column in columns]
+    if filters is not None:
+        body["filters"] = filters
+    if index is not None:
+        body["index"] = index
+    return json.dumps(body, default=_json_value)
 
 
 def _check(return_type: str) -> None:

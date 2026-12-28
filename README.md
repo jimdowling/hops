@@ -326,7 +326,7 @@ Requests raise the classes below, all subclasses of `hops.RonDBError`, which car
 |---|---|
 | `hops.AuthError` | The login was refused, or the user lacks a privilege the request needs (401). |
 | `hops.ConflictError` | A row to insert exists already (409). |
-| `hops.NotFoundError` | A row to update or delete does not exist (404). |
+| `hops.NotFoundError` | A row to update or delete does not exist, or a table or a column does not (404). |
 | `hops.UnavailableError` | The server cannot be reached or cannot serve the request now, a read got no answer in time, or too many logins failed (429, 503, 504). Trying again later is safe. |
 | `hops.UnknownOutcomeError` | A write was sent and no answer came back, or its answer cannot be read. |
 | `hops.RonDBError` | Any other failure the server reports. |
@@ -338,7 +338,7 @@ A read that cannot connect is tried three times, a write once.
 **`UnknownOutcomeError`** means the write may or may not have been applied.
 The library never sends it again.
 Of a call with many rows, the requests before the one that failed were applied and those after it were not sent.
-The same holds when a later request of a call cannot be sent at all: the call then raises a plain `RonDBError` that says how many rows went before, in place of an `UnavailableError`, since trying the whole call again is not safe.
+A call that met a 429, 503 or 504 after rows of it were written, or may have been, raises a plain `RonDBError` with that status in place of an `UnavailableError`, since trying the whole call again is not safe. That is so when a later request of the call is turned away or cannot be sent, when some rows of a request are written and others are not (`failed` lists those), and when the server turns away a request of several rows as a whole, which it may do at any of its rows.
 What to do depends on the write:
 
 - An `upsert` or an `update` can be sent again as it is: it writes the same values.
@@ -516,7 +516,7 @@ fv = shared.get_feature_view("customer_spend", version=1)
 | `get_or_create_feature_view(name, query, version, ...)` | The view of that name and version, or else a new one. |
 | `get_feature_views(name)` | Every version. |
 
-`fv.update()` writes a changed `fv.description` and nothing else, and `fv.delete()` deletes the view with its training dataset versions and their files. When another program has deleted the view, or made another one of its name and version, these methods and those of its training datasets raise `hops.errors.FeatureViewError`.
+`fv.update()` writes a changed `fv.description` and nothing else, and `fv.delete()` deletes the view with its training dataset versions and their files. When another program has deleted the view, or made another one of its name and version, these methods and those of its training datasets raise `hops.errors.FeatureViewError`. Changes to a view are made under a file lock beside its directory; on a file system without locks, two programs must not replace a view and change it at the same time.
 The registry also keeps the training dataset versions of its views and [transformation functions](#keeping-functions).
 
 **Reading a view from a registry executes the code of its transformation functions.** Only those who may run code in the programs that read from the directory should be able to write to it.
@@ -549,11 +549,13 @@ fv.get_feature_vector({"customer_id": 9}, allow_missing=True, timeout=0.05)
 `fv.get_feature_vectors(serving_keys, ...)` takes a list of entries and reads one vector per entry, in their order.
 Both have an async form, `get_feature_vector_async` and `get_feature_vectors_async`, which runs the read in a thread.
 
-- **`passed_features`** gives values of features by name, one dict or one per entry. They replace what is read, and a table whose features are all passed is not read and needs no key.
+- **`passed_features`** gives values of features by name, one dict or one per entry. They replace what is read, and a table whose features are all passed is not read and needs no key. A table joined on a feature that is passed is read by the passed value, unless the entry gives its key.
 - **`return_type`**: `"list"` for the values, `"numpy"` for an array (of numbers only when NumPy holds every value exactly, otherwise of objects), `"pandas"` or `"polars"` for a DataFrame with a row per entry.
 - **A collected feature** is a list of dicts, one per row, newest first unless the collect is ascending. Of an entity without rows it is an empty list. A collect ordered by a string column is served only when the column has a `_bin` collation, since RonSQL otherwise orders the rows by the collation and the client and the offline engines by code point.
 - **An aggregate** over no rows is 0 for a count and `None` for the other functions. Its window is counted back from the time of the read, from one instant for all entries of a call, and has no upper bound. RonSQL computes the aggregates of a DECIMAL column as doubles, so a served sum, minimum, maximum or average is exact to about 15 significant digits; the offline statement gives the exact decimal.
 - **`allow_missing`**: without it, `hops.errors.MissingFeaturesError`, a `LookupError`, is raised when a table has no row for the entry. With it, the features of that table are `None`. A feature that is a key column has the entry's value either way. Join types do not drop vectors online: a batch returns one vector per entry.
+- **The minimum or maximum of a string** is served only when the column has a `_0900_bin` collation, and the sum or average of a YEAR column not at all: RonSQL compares by the collation, and does not add years.
+- **A nested join** is served only over columns of the same type, length, precision and collation: RonSQL does not convert a value it joins on.
 - **A TEXT, BLOB or BIT column** cannot be collected, aggregated or read under a nested join online, and such a view is refused when it is compiled: RonSQL neither returns nor aggregates them.
 - **An entry** that lacks a key, names something that is no serving key, or gives a value that is not of the key's type raises `hops.errors.EntryError`, a `ValueError`.
 - **`timeout`**, in seconds, bounds the requests of the read as a whole: each gets the time that is left, and `hops.UnavailableError` is raised when the read runs out of it. Transformation functions and the conversion to the return type run after the last answer and are not bounded. Without it each request has the connection's timeout.
@@ -627,12 +629,14 @@ lake = hops.offline(
 Nothing is contacted until the first read, or `lake.connect()`. Then a DuckDB session is opened in UTC, the extensions are loaded and the catalog is attached.
 One such object holds one DuckDB connection and is not for use from several threads at once. `lake.close()` closes it.
 
-**What is read.** lakeSync writes a table in one of two modes, which the library tells apart by the columns of the Iceberg table:
+**What is read.** lakeSync writes a table in one of two modes, which the library reads from the table's property `lakesync.mode`. Without the property, or with a DuckDB that cannot read it, a table with the column `_op` is an append-mode table:
 
 - A **mirror-mode** table holds the rows RonDB holds and is read as it is.
-- An **append-mode** table holds one row per change. Of it the newest row of each primary key is read, without the keys whose newest change is a delete and without the columns lakeSync adds. That is the table as RonDB holds it: a row corrected later is seen in its corrected form.
+- An **append-mode** table holds one row per change. Of it the newest row of each primary key is read, without the keys whose newest change is a delete and without the columns lakeSync adds. A row corrected later is seen in its corrected form. That is the table as RonDB holds it, as far as lakeSync captured every change: of a gap in the capture, which lakeSync fills by reading the table again, a delete leaves no trace, and the deleted row is still read. The snapshot that closes a gap has `lakesync.gap-gcis` in its summary.
 
 A ring buffer table is not read offline.
+
+**String keys.** RonDB compares strings by the collation of the column, and under most collations two different strings are equal, as `a` and `A`, or `a` and `a ` under `utf8mb4_bin`. DuckDB and Spark compare the characters. A read that would tell entities apart by such a column raises `hops.errors.QueryError`: one that joins on it, collects or aggregates by it, or picks the newest row of an append-mode table by it. It needs a `_0900_bin` collation. For a column that holds no two strings that differ only so, declare the table with a [schema](#getting-a-table) of plain types, which names no collation.
 
 `TableOffline`, imported from `hops.offline`, reads tables held in memory the same way, for tests and small data.
 The examples below use it, so that they run without a catalog. The times are UTC without a zone, as DATETIME columns hold them.
@@ -752,7 +756,7 @@ print(len(X_train), len(X_test))
 ```
 
 With sizes a split is random. A size is the share of the rows in that part, between 0 and 1, rounded to whole rows.
-The rows are read into memory and split there; with a `seed` the same rows give the same parts.
+The rows are read into memory and split there; with a `seed` the same rows give the same parts, whichever keys, event times and helper columns are asked for.
 With times the parts are ranges of the event time of the outermost table, each from its start on and before its end. A bound that is left out is that of the part beside it:
 
 ```python
@@ -786,13 +790,14 @@ for dataset in fraud.get_training_datasets():
 |---|---|
 | `get_training_data(version)`, `get_train_test_split(version)`, `get_train_validation_test_split(version)` | Read the rows of a version again: the same snapshots, split and statistics. The method has to fit the split of the version. A version read with `transformed=False` is read that way again. |
 | `create_training_data(...)`, `create_train_test_split(...)`, `create_train_validation_test_split(...)` | Read as the methods above and write the transformed rows to files. They return `(version, None)`: Hopsworks has a job in the second place, and here the files are there when the call returns. The getters read them from the files. |
-| `recreate_training_dataset(version)` | Writes the files of a version again, under new names, and deletes the ones before. When it fails the version is as it was. |
+| `recreate_training_dataset(version)` | Writes the files of a version again, under new names, and deletes the ones before. When it fails the version is as it was. When only the deletion fails, the version has the new files and a warning names the old ones. |
 | `get_training_datasets()`, `get_training_dataset_schema(version)`, `get_training_dataset_statistics(version, before_transformation=False)` | What is known of the versions. |
 | `purge_training_data(version)`, `purge_all_training_data()` | Delete the files and keep the version. |
 | `delete_training_dataset(version)`, `delete_all_training_datasets()` | Delete the version with its files. Its number is not used again. |
 | `init_serving(version)`, `init_batch_scoring(version)` | Choose the version whose [statistics](#statistics) the transformation functions use. |
 
 - Files are written to `location`, a directory or a URI that `pyarrow.fs.FileSystem.from_uri` takes, or else to the registry of the connection, as `data_format="parquet"`, `"csv"` or `"tsv"`. They hold the primary keys, the event times and the helper columns too, and a getter leaves them out unless it is asked for them.
+- A query with a `limit` makes no training dataset version, since two reads of one snapshot can keep different rows.
 - A version in memory is read from the tables again. When the catalog no longer has one of its snapshots, the getter raises `hops.errors.SnapshotError`. Tables given to `hops.TableOffline` have no snapshots and are read as they are.
 - The `transformation_context` of a read is not recorded. A getter needs the same one for the same values.
 - The versions are kept in the registry of the connection, or on the view when it has none, and in the file that `save` writes.

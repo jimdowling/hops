@@ -35,6 +35,9 @@ TableKey = tuple[str, str]
 # The name the catalog is attached under in the DuckDB session.
 CATALOG = "lake"
 
+# The table property in which lakeSync keeps the mode, `append` or `mirror`.
+MODE_PROPERTY = "lakesync.mode"
+
 
 def _duckdb():
     try:
@@ -305,8 +308,7 @@ class CatalogOffline(Offline):
         try:
             if key not in self._modes:
                 columns = {row[0] for row in connection.sql(f"DESCRIBE {name}").fetchall()}
-                # Ported from lakeSync's readers: an append-mode table has the column `_op`.
-                self._modes[key] = APPEND if OPERATION in columns else MIRROR
+                self._modes[key] = self._mode(name) if OPERATION in columns else MIRROR
             # A DuckDB 2 relation has fetchall() only.
             newest = connection.sql(
                 f"SELECT snapshot_id FROM iceberg_snapshots({name}) "
@@ -320,6 +322,19 @@ class CatalogOffline(Offline):
         if not newest:
             return Relation(parts, self._modes[key], empty=True)
         return Relation(parts, self._modes[key], int(newest[0][0]))
+
+    def _mode(self, name: str) -> str:
+        """The mode of a table with the column `_op`, which every append-mode
+        table has: a mirrored RonDB table can have a column of that name too.
+        lakeSync writes the mode as a property of the table."""
+        try:
+            properties = self.connection.sql(
+                f"SELECT key, value FROM iceberg_table_properties({name})"
+            ).fetchall()
+        except _duckdb().CatalogException:
+            # An older DuckDB does not have the function.
+            return APPEND
+        return MIRROR if dict(properties).get(MODE_PROPERTY) == MIRROR else APPEND
 
     def _has_snapshot(self, relation: Relation, snapshot: int) -> bool:
         name = ".".join(quote_identifier(part, DUCKDB.name) for part in relation.parts)

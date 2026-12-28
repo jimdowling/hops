@@ -389,7 +389,11 @@ class TestSplits:
                 self.rows = pa.table({**more, **columns})
 
             def read(self, query, **options):
-                return self.rows
+                rows = self.rows
+                for name in options["features"]:
+                    if name not in rows.column_names:
+                        rows = rows.append_column(name, pa.nulls(rows.num_rows))
+                return rows
 
         for fv, more in ((plain, {}), (tied, {"reviewer": ["r0"] * 8})):
             parts = [

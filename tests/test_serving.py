@@ -325,6 +325,31 @@ class TestPointReads:
         assert vector == {"account_id": 1, "daily_limit": 500}
         assert db.batches() == [[("limits", {"account_id": 1}, ("daily_limit",))]]
 
+    def test_a_column_of_a_row_that_was_not_asked_for_is_left_out(self, db, monkeypatch):
+        plan = plan_of(accounts.select(["plan"]))
+        row = {"plan": "gold", "secret": 1}
+        monkeypatch.setattr(db, "_batch_read", lambda operations, timeout=None: [row])
+
+        assert plan.read(db, [{"account_id": 1}]) == [{"plan": "gold"}]
+
+    def test_a_key_has_the_type_and_the_range_of_its_column(self):
+        wide = declare("wide", {"id": "bigint unsigned", "v": "int"}, ["id"])
+        small = declare("small", {"id": "int", "v": "int"}, ["id"])
+        db = FakeConnection(wide, small)
+        largest = 2**64 - 1
+        monkey = []
+        db._batch_read = lambda operations, timeout=None: monkey.extend(operations) or [{"v": 1}]
+
+        assert plan_of(wide.select(["id", "v"])).read(db, [{"id": str(largest)}]) == [
+            {"id": largest, "v": 1}
+        ]
+        [(_, key, _)] = monkey
+        assert key == {"id": largest} and type(key["id"]) is int
+        for table, value in ((wide, -1), (wide, 2**64), (small, 2**31)):
+            with pytest.raises(errors.EntryError, match="is a int that is not a value of a"):
+                plan_of(table.select(["v"])).read(db, [{"id": value}])
+        assert len(monkey) == 1
+
     def test_a_key_of_a_joined_table_is_its_feature_under_the_prefix(self, db):
         query = accounts.select(["plan"]).join(
             limits.select(["account_id", "daily_limit"]), on=["account_id"], prefix="l_"
@@ -390,6 +415,28 @@ class TestFollowedKeys:
 
         assert [vector["o_country"] for vector in vectors] == ["NO", "FI"]
         assert [len(operations) for operations in db.batches()] == [3, 1]
+
+    def test_a_passed_join_column_is_the_key(self, db):
+        query = accounts.select(["plan", "owner_id"]).join(
+            owners.select(["country"]), on=["owner_id"], prefix="o_"
+        )
+        plan = plan_of(query)
+        entry = {"account_id": 1}
+
+        # The whole root is passed: only the joined table is read.
+        passed = {"plan": "mine", "owner_id": 20}
+        assert plan.read(db, [entry], passed=[passed]) == [{**passed, "o_country": "NO"}]
+        assert plan.read(db, [{}], passed=[passed]) == [{**passed, "o_country": "NO"}]
+        assert db.batches() == [[("owners", {"owner_id": 20}, ("country",))]] * 2
+        # The key of the entry goes before it, and the rest of the root is read.
+        [vector] = plan.read(db, [{**entry, "o_owner_id": 30}], passed=[passed])
+        assert vector == {**passed, "o_country": "FI"}
+        [vector] = plan.read(db, [entry], passed=[{"owner_id": 20}])
+        assert vector == {"plan": "gold", "owner_id": 20, "o_country": "NO"}
+        # None joins nothing.
+        nothing = {"plan": "mine", "owner_id": None}
+        [vector] = plan.read(db, [entry], passed=[nothing], allow_missing=True)
+        assert vector == {**nothing, "o_country": None}
 
     def test_a_key_the_first_round_read_is_not_read_again(self, db):
         # Accounts 1 and 5 have one owner: the entry gives it for one, the
@@ -663,6 +710,26 @@ class TestAggregates:
 
         assert plan.reads[0].grouped is None
         assert vectors == [{"count": 2}, {"count": 0}]
+
+    @pytest.mark.parametrize("collation", ["utf8mb4_0900_ai_ci", "utf8mb4_bin", ""])
+    def test_the_extreme_of_a_string_needs_an_order_by_code_point(self, collation):
+        def query(of):
+            named = declare(
+                "named",
+                {
+                    "id": "int",
+                    "ts": "datetime",
+                    "name": ColumnType("string", length=16, collation=of),
+                },
+                ["id", "ts"],
+                event_time="ts",
+            )
+            return named.select([]).aggregate({"name": ["max"], "*": ["count"]}, window=60)
+
+        with pytest.raises(errors.UnservableError, match="name_max of table named is the max"):
+            plan_of(query(collation))
+        plan_of(query(collation), features=["count"])
+        plan_of(query("utf8mb4_0900_bin"))
 
 
 class TestCollects:
@@ -1340,11 +1407,13 @@ class TestScan:
     def test_the_rows_of_one_table(self, db, monkeypatch):
         asked = {}
 
-        def scan(columns, **options):
-            asked.update(options, columns=columns)
+        def scan(table, columns, limit, index, timeout):
+            asked.update(
+                table=table.name, columns=columns, limit=limit, index=index, timeout=timeout
+            )
             return [{"ts": ago(minutes=5), "amount": 30}, {"ts": ago(minutes=20), "amount": 50}]
 
-        monkeypatch.setattr(tx, "scan", scan, raising=False)
+        monkeypatch.setattr(db, "_scan_rows", scan, raising=False)
 
         names, rows = self.scan(db, tx.select(["ts", "amount"]), {"account_id": "1"}, limit=2)
 
@@ -1355,6 +1424,7 @@ class TestScan:
         ]
         bound = {"values": [1], "inclusive": True}
         assert asked == {
+            "table": "tx",
             "columns": ["ts", "amount"],
             "limit": 2,
             "timeout": None,
@@ -1368,8 +1438,10 @@ class TestScan:
         assert db.requests == []
 
     def test_a_scan_has_a_timeout(self, db, monkeypatch):
-        asked = {}
-        monkeypatch.setattr(tx, "scan", lambda columns, **options: asked.update(options) or [])
+        asked = []
+        monkeypatch.setattr(
+            db, "_scan_rows", lambda *args: asked.append(args[-1]) or [], raising=False
+        )
         collected = accounts.select(["plan"]).join(
             tx.select(["amount"]).collect(3), on=["account_id"], prefix="last_"
         )
@@ -1384,7 +1456,7 @@ class TestScan:
         scan(resolved, 5)
         scan(one_table, 5)
 
-        assert 0 < db.timeouts[0] <= 5 and 0 < asked["timeout"] <= 5
+        assert 0 < db.timeouts[0] <= 5 and 0 < asked[0] <= 5
         for query in (resolved, one_table):
             with pytest.raises(errors.UnavailableError, match="within its timeout of 0 seconds"):
                 scan(query, 0)

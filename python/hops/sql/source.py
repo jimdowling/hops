@@ -42,6 +42,25 @@ _RANK = "hopsworks_source_rank"
 _RANKED = "hopsworks_source"
 
 
+def check_text_key(table: Table, column: str) -> None:
+    """Raises `hops.errors.QueryError` for a string column that RonDB compares
+    by a collation in which two different strings can be equal, as `a` and `A`
+    or `a` and `a `. The engines compare strings by their characters and would
+    take one entity for two. A column declared without a collation is taken to
+    hold no two such strings."""
+    kind = table.schema.column(column).type
+    collation = kind.collation.lower()
+    if kind.kind not in ("string", "text") or not collation or collation.endswith("_0900_bin"):
+        return
+    raise errors.QueryError(
+        f"column {column} of table {table.database}.{table.name} is a key of an offline read "
+        f"and has the collation {kind.collation}, in which RonDB takes different strings for "
+        "equal where the offline engines do not. Give the column a _0900_bin collation, or, "
+        "when it holds no two strings that differ only so, declare the table with a schema "
+        "that names no collation"
+    )
+
+
 def source_relation(
     table: Table, columns: Collection[str], dialect: Dialect, naming: Naming
 ) -> str:
@@ -50,8 +69,8 @@ def source_relation(
     for a table read at a snapshot and for one that has no snapshot.
 
     Raises `hops.errors.QueryError` for a ring buffer table, whose offline copy
-    keeps the rows the ring has overwritten, and for a table the naming does
-    not know.
+    keeps the rows the ring has overwritten, for a table the naming does not
+    know, and for an append-mode table with a key `check_text_key` refuses.
     """
     if table.schema.ring is not None:
         raise errors.QueryError(
@@ -72,6 +91,8 @@ def source_relation(
             return f"(SELECT {select}\nFROM {name})"
     if relation.mode == MIRROR:
         return name
+    for key in table.primary_key:
+        check_text_key(table, key)
     keys = ", ".join(dialect.quote(key) for key in table.primary_key)
     operation = dialect.quote(OPERATION)
     newest = (

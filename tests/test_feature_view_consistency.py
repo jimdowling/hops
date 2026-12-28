@@ -268,7 +268,7 @@ class TestVersions:
         assert event_time(np.int64(1769860800)) == event_time(1769860800)
 
 
-def test_the_split_orders_by_inputs_before_helpers(monkeypatch):
+def test_the_split_orders_by_inputs_and_row_identity_only(monkeypatch):
     seen = []
     parts = random_parts
 
@@ -285,8 +285,10 @@ def test_the_split_orders_by_inputs_before_helpers(monkeypatch):
         training_helper_columns=["user_id", "amount"],
         on_demand_functions=[times("amount")],
     )
-    arrow(fv.train_test_split, 0.5, seed=1, training_helper_columns=True)
-    assert seen == [{"case_id", "amount", "is_fraud"}]
+    x_train, *_ = arrow(fv.train_test_split, 0.5, seed=1, training_helper_columns=True)
+    identity = {name for name in seen[0] if name.startswith("__hops_row_")}
+    assert seen[0] - identity == {"case_id", "amount", "is_fraud"} and len(identity) == 2
+    assert not identity & {*x_train.column_names}
 
 
 class TestConversion:
@@ -430,3 +432,68 @@ class TestRegistry:
         for each in made:
             each.save()
         assert [each.version for each in made] == [2, 3]
+
+
+class TestSplitMembership:
+    def tied(self):
+        """Rows that differ in their key and their time only, the later the
+        lower the key."""
+        rows = pa.table(
+            {
+                "case_id": pa.array(range(1, 21), pa.int64()),
+                "user_id": pa.array([1] * 20, pa.int64()),
+                "ts": pa.array([hour(20 - n) for n in range(20)], pa.timestamp("us")),
+                "amount": pa.array([7] * 20, pa.int32()),
+                "is_fraud": pa.array([0] * 20, pa.int32()),
+                "reviewer": pa.array(["r"] * 20),
+            }
+        )
+        fv = hops.FeatureView("tied", cases.select(["amount", "is_fraud"]), 1, labels=["is_fraud"])
+        return fv, hops.TableOffline({("shop", "chargebacks"): rows})
+
+    def test_keys_and_times_that_are_asked_for_do_not_change_the_parts(self):
+        fv, offline = self.tied()
+        more = {"offline": offline, "dataframe_type": "arrow"}
+        time = "shop_chargebacks_ts"
+        first, *_ = fv.train_test_split(0.5, seed=7, event_time=True, **more)
+        both, *_ = fv.get_train_test_split(1, event_time=True, primary_key=True, **more)
+        bare, *_ = fv.get_train_test_split(1, **more)
+
+        assert first.column(time) == both.column(time)
+        assert bare.column_names == ["amount"]
+        assert set(both.column_names) == {"amount", time, "shop_chargebacks_case_id"}
+
+    def test_a_query_with_a_limit_makes_no_version(self):
+        fv = hops.FeatureView("some", cases.select(["amount"]).limit(5), 1)
+
+        with pytest.raises(FeatureViewError, match="has a limit"):
+            fv.training_data(offline=lake())
+        assert fv.get_training_datasets() == []
+        assert arrow(fv.get_batch_data).num_rows == 5
+
+
+def test_a_label_is_not_returned_with_the_keys_or_times_of_batch_data():
+    fv = hops.FeatureView(
+        "timed", cases.select(["case_id", "ts", "amount"]), 1, labels=["case_id", "ts"]
+    )
+
+    batch = arrow(fv.get_batch_data, primary_key=True, event_time=True)
+
+    assert batch.column_names == ["amount"]
+
+
+def test_a_recreation_whose_cleanup_fails_is_made(tmp_path, monkeypatch):
+    fv = view(transformation_functions=[times("amount")])
+    fv.create_training_data(location=str(tmp_path), offline=lake())
+    [old] = fv.get_training_datasets()[0].files.values()
+
+    def refused(dataset):
+        raise PermissionError("cannot delete")
+
+    monkeypatch.setattr(training_dataset, "delete_files", refused)
+    with pytest.warns(UserWarning, match="could not all be deleted: cannot delete") as warned:
+        fv.recreate_training_dataset(1, transformation_context={"factor": 9}, offline=lake())
+
+    assert old in str(warned[0].message)
+    amounts = arrow(fv.get_training_data, 1)[0].column("times_amount_").to_pylist()
+    assert all(value % 9 == 0 for value in amounts)

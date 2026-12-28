@@ -260,3 +260,59 @@ class TestFunctions:
 
         names = [each.name for each in connection.get_transformation_functions()]
         assert names[-1] == "doubled" and len(names) == 19
+
+
+class TestReplacement:
+    """A view that another program replaces while an operation of an object of
+    the old one is under way."""
+
+    def replace(self, server, connect):
+        answer(server)
+        connect().get_feature_view("fraud", 1).delete()
+        return create(connect(), 1, description="new")
+
+    def test_an_update_and_a_replacement_do_not_mix(self, server, connect, monkeypatch):
+        fv = create(connect(), 1)
+        registry = fv._registry
+        write = Registry.write_view
+        reached, replaced = threading.Event(), threading.Event()
+
+        def replacing():
+            reached.wait(5)
+            self.replace(server, connect)
+            replaced.set()
+
+        def slow(self, name, version, document):
+            if self is registry:
+                reached.set()
+                # The other program waits for the lock this one holds.
+                assert not replaced.wait(0.3)
+            write(self, name, version, document)
+
+        monkeypatch.setattr(Registry, "write_view", slow)
+        thread = threading.Thread(target=replacing)
+        thread.start()
+        fv.description = "old"
+        fv.update()
+        thread.join()
+
+        assert registry.read_view("fraud", 1)["description"] == "new"
+        with pytest.raises(FeatureViewError, match="was replaced"):
+            fv.update()
+
+    def test_a_version_that_fails_leaves_that_of_the_new_view(self, server, connect, monkeypatch):
+        fv = create(connect(), 1)
+        claim = fv._claim_training_dataset
+
+        def claimed():
+            version = claim()
+            new = self.replace(server, connect)
+            new.training_data(description="of the new view")
+            return version
+
+        monkeypatch.setattr(fv, "_claim_training_dataset", claimed)
+        with pytest.raises(FeatureViewError, match="was replaced"):
+            fv.training_data()
+
+        [document] = fv._registry.read_training_datasets("fraud", 1).values()
+        assert document["description"] == "of the new view"

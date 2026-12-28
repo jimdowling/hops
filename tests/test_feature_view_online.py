@@ -11,6 +11,7 @@ import pytest
 import hops
 from hops import errors, serving
 from hops._feature_view_online import _vectors
+from hops.udf import udf
 from test_serving import (
     ACCOUNTS,
     LIMITS,
@@ -23,6 +24,21 @@ from test_serving import (
 )
 
 NAMES = ["account_id", "plan", "daily_limit", "h_count", "h_amount_sum", "h_amount_avg"]
+
+
+@udf(float, mode="python")
+def share(balance, daily_limit):
+    return balance / daily_limit
+
+
+@udf(int, mode="python")
+def events_in(tx_collect):
+    return len(tx_collect)
+
+
+@udf(float, mode="python")
+def halved(balance):
+    return balance / 2
 
 
 @pytest.fixture(autouse=True)
@@ -462,3 +478,68 @@ class TestHopsworksArguments:
         assert frame["n"].dtype == float
         rows[0]["id"] = 2**64 - 1
         assert _vectors(rows, ["id"], "pandas", batch=True)["id"][0] == 2**64 - 1
+
+
+class TestStages:
+    """What a read with a stage of the functions left out reads and returns."""
+
+    def view(self, db, **roles):
+        query = accounts.select(["plan", "balance"]).join(
+            limits.select(["daily_limit"]), on=["account_id"]
+        )
+        roles.setdefault("transformation_functions", [share])
+        return hops.FeatureView(
+            "staged", query, 1, connection=db, inference_helper_columns=["daily_limit"], **roles
+        )
+
+    def test_the_helper_of_a_function_that_does_not_run_is_not_read(self, db):
+        fv = self.view(db)
+
+        # Account 3 has no row in limits.
+        for more in ({"on_demand_features": False}, {}):
+            vector = fv.get_feature_vector({"account_id": 3}, transform=False, **more)
+            assert vector == ["free", 7.25]
+        with pytest.raises(errors.MissingFeaturesError, match="daily_limit"):
+            fv.get_feature_vector({"account_id": 3})
+        assert fv.get_feature_vector({"account_id": 1})[-1] == 100.5 / 500
+
+    def test_a_request_parameter_replaces_nothing_when_no_function_runs(self, db):
+        vector = self.view(db).get_feature_vector(
+            {"account_id": 1}, request_parameters={"balance": 3.0}, transform=False
+        )
+
+        assert vector == ["gold", 100.5]
+
+
+class TestCollectedAlone:
+    """Vectors with collected features only, which are lists of lists too."""
+
+    @pytest.mark.parametrize("role", ["transformation_functions", "on_demand_functions"])
+    def test_a_vector_is_not_a_batch(self, db, role):
+        fv = hops.FeatureView(
+            "events",
+            tx.select(["amount"]).collect(2),
+            1,
+            connection=db,
+            **{role: [events_in]},
+        )
+        apply = fv.transform if role == "transformation_functions" else None
+        apply = apply or fv.compute_on_demand_features
+        raw = {"transform": False, "on_demand_features": False}
+        entries = [{"account_id": key} for key in (1, 2, 99)]
+
+        singles = [fv.get_feature_vector(entry, **raw, allow_missing=True) for entry in entries]
+        batch = fv.get_feature_vectors(entries, **raw, allow_missing=True)
+
+        assert [len(vector[0]) for vector in singles] == [2, 1, 0]
+        assert [apply(vector)[-1] for vector in singles] == [2, 1, 0]
+        assert [vector[-1] for vector in apply(batch)] == [2, 1, 0]
+        assert [vector[-1] for vector in apply(batch[:1])] == [2]
+
+    def test_a_batch_of_one_vector_stays_a_batch(self, db):
+        fv = hops.FeatureView(
+            "plain", accounts.select(["balance"]), 1, connection=db, on_demand_functions=[halved]
+        )
+
+        assert fv.compute_on_demand_features([[2.0]]) == [[2.0, 1.0]]
+        assert fv.compute_on_demand_features([2.0]) == [2.0, 1.0]

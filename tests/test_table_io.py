@@ -710,3 +710,59 @@ def test_a_delete_and_a_read_do_not_look_at_values_outside_the_key(server):
     server.found(None)
     assert table.get_many([{"id": 1, "unused": {1}}]) == [None]
     assert bodies(server.requests[0]) == [{"filters": [{"column": "id", "value": 1}]}]
+
+
+def test_a_request_the_server_was_busy_in_is_not_an_error_that_says_try_again(server):
+    table = orders(server)
+    rows = [{"id": 1, "total": 1}, {"id": 2, "total": 2}]
+    server.written(200, 429)
+    with pytest.raises(hops.RonDBError) as raised:
+        table.upsert(rows)
+    assert type(raised.value) is hops.RonDBError
+    assert (raised.value.status, raised.value.failed) == (429, [(1, 429)])
+    # The server answers for the whole request when one of its rows runs into a limit.
+    server.reply("busy", 429)
+    with pytest.raises(hops.RonDBError, match="may have been written") as raised:
+        table.upsert(rows)
+    assert type(raised.value) is hops.RonDBError
+    # Nothing is written when every row was turned away, and when the only one was.
+    server.written(429, 429)
+    server.reply("busy", 429)
+    for given in (rows, rows[:1]):
+        with pytest.raises(hops.UnavailableError):
+            table.upsert(given)
+
+
+def test_an_operation_that_failed_for_another_reason_than_a_missing_row(server):
+    table = orders(server)
+    reason = {"code": 404, "message": "Column 'colour' does not exist", "body": {"data": {}}}
+    for _ in range(2):
+        server.reply({"result": [reason]})
+    with pytest.raises(hops.NotFoundError, match="Column 'colour' does not exist"):
+        table._connection._batch_read([(table, {"id": 1}, ["total"])])
+    with pytest.raises(hops.NotFoundError, match="Column 'colour' does not exist") as raised:
+        table.update({"id": 1, "total": 1})
+    assert raised.value.failed == [(0, 404)]
+
+
+def test_a_failed_operation_is_reported_before_a_value_that_does_not_fit(server):
+    table = orders(server)
+    server.reply(
+        {
+            "result": [
+                {"code": 200, "body": {"data": {"day": "0000-00-00"}}},
+                {"code": 400, "message": "bad value", "body": {"data": {}}},
+            ]
+        }
+    )
+    with pytest.raises(hops.RonDBError, match="bad value"):
+        table._connection._batch_read([(table, {"id": n}, ["day"]) for n in (1, 2)])
+
+
+def test_names_of_a_reply_are_json_strings(server):
+    connection = server.connection()
+    table = connection.table("odd", schema={"id": "int", 'a"b\\': "int"}, primary_key=["id"])
+    server.found({'a"b\\': 5})
+    server.reply({"data": [{'a"b\\': 6}]})
+    assert connection._batch_read([(table, {"id": 1}, ['a"b\\'])]) == [{'a"b\\': 5}]
+    assert table.scan(['a"b\\']) == [{'a"b\\': 6}]
