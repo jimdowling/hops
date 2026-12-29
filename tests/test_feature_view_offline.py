@@ -13,6 +13,7 @@ import pyarrow as pa
 import pytest
 
 from hops import FeatureView
+from hops.builtin_transformations import one_hot_encoder
 from hops.offline import Offline, TableOffline
 from offline_cases import append_table, change, current_rows, mirror_table, table
 
@@ -455,3 +456,47 @@ class TestSplits:
         for row in [*x_train.to_pylist(), *x_test.to_pylist()]:
             user = row["user_id"]
             assert [item["v"] for item in row["events_collect"]] == [user + 20, user + 10]
+
+
+class TestDeclaredBoolean:
+    """RonDB stores a boolean as a tinyint, and the offline copy has the
+    integer."""
+
+    flags = table("shop", "flags", {"id": "bigint", "flag": "boolean"}, ["id"])
+
+    def offline(self):
+        return TableOffline(
+            {
+                ("shop", "flags"): mirror_table(
+                    {"id": pa.int64(), "flag": pa.int32()},
+                    [{"id": n, "flag": flag} for n, flag in enumerate([1, 0, 1, None])],
+                )
+            }
+        )
+
+    def test_it_is_read_as_a_boolean(self):
+        fv = FeatureView("flags", self.flags.select(["id", "flag"]), 1)
+
+        read = fv.get_batch_data(offline=self.offline(), dataframe_type="arrow").sort_by("id")
+
+        assert read.schema.field("flag").type == pa.bool_()
+        assert read.column("flag").to_pylist() == [True, False, True, None]
+
+    def test_an_encoder_is_fitted_with_the_values_it_is_given(self):
+        fv = FeatureView(
+            "flags",
+            self.flags.select(["id", "flag"]),
+            1,
+            transformation_functions=[one_hot_encoder("flag")],
+        )
+
+        x, _ = fv.training_data(offline=self.offline(), dataframe_type="arrow")
+
+        [dataset] = fv.get_training_datasets()
+        assert dataset.statistics["flag"]["unique_values"] == [False, True]
+        rows = x.sort_by("id").to_pylist()[:3]
+        assert [[value for name, value in row.items() if name != "id"] for row in rows] == [
+            [False, True],
+            [True, False],
+            [False, True],
+        ]

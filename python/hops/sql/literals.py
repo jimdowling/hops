@@ -136,7 +136,9 @@ def render_literal(value: Any, feature_type: str, dialect: str) -> str:
     if isinstance(typed, float):
         return _float_text(typed, dialect)
     if isinstance(typed, str):
-        return "'" + typed.replace("'", "''") + "'"
+        # Spark before 4.1 reads '' inside a literal as the end of one literal and the
+        # start of the next, and joins the two without the quote.
+        return "'" + typed.replace("'", "\\'" if dialect == SPARK else "''") + "'"
     if isinstance(typed, datetime):
         return _timestamp_text(typed, dialect)
     return _date_text(typed, dialect)

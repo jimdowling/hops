@@ -13,6 +13,7 @@ from hops.schema import ColumnType
 from hops.sql.literals import (
     DIALECTS,
     MAX_STRING_LENGTH,
+    SPARK,
     base_type,
     check_column_range,
     coerce_value,
@@ -177,9 +178,10 @@ class TestFloats:
 
 class TestStrings:
     @ALL
-    def test_apostrophes_are_doubled(self, dialect):
-        assert render_literal("o'brien", "string", dialect) == "'o''brien'"
-        assert render_literal("' OR 1=1 -- ", "string", dialect) == "''' OR 1=1 -- '"
+    def test_apostrophes_are_escaped(self, dialect):
+        quote = "\\'" if dialect == SPARK else "''"
+        assert render_literal("o'brien", "string", dialect) == f"'o{quote}brien'"
+        assert render_literal("' OR 1=1 -- ", "string", dialect) == f"'{quote} OR 1=1 -- '"
         assert render_literal("", "string", dialect) == "''"
         assert render_literal("smörgås 寿司", "string", dialect) == "'smörgås 寿司'"
 

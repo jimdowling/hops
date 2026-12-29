@@ -11,7 +11,7 @@ from dataclasses import replace
 import pytest
 
 import hops
-from hops import errors
+from hops import errors, training_dataset
 from hops.builtin_transformations import standard_scaler
 from hops.errors import FeatureViewError, TransformationError, VersionWarning
 from hops.registry import Registry, Taken
@@ -136,7 +136,8 @@ class TestViews:
 
         version, _ = fv.create_training_data()
         root = connection.registry.path
-        assert os.listdir(f"{root}/training_data") == [f"fraud_1_{version}"]
+        [directory] = os.listdir(f"{root}/training_data")
+        assert directory == f"fraud_1_{version}_{fv._registry_id[:8]}"
         fv.delete()
         assert connection.get_feature_view("fraud", 1) is None
         assert os.listdir(f"{root}/training_data") == []
@@ -231,6 +232,59 @@ class TestAlteredTable:
         server.reply(self.now(without("amount")))
         with pytest.raises(FeatureViewError, match=r"shop\.chargebacks\.amount"):
             connect().get_feature_view("fraud", 1)
+
+
+class TestUnfinishedTrainingData:
+    """A program that ended after it wrote the files of a version and before
+    it kept the version."""
+
+    def ended_early(self, fv, monkeypatch):
+        def ends(dataset):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(training_dataset, "delete_files", lambda dataset: dataset)
+        monkeypatch.setattr(fv, "_made", ends)
+        with pytest.raises(KeyboardInterrupt):
+            fv.create_training_data()
+        monkeypatch.undo()
+
+    def test_a_view_made_again_writes_its_first_version(self, server, connect, monkeypatch):
+        connection = connect()
+        fv = create(connection, 1)
+        self.ended_early(fv, monkeypatch)
+        root = f"{connection.registry.path}/training_data"
+        [left] = os.listdir(root)
+        registry = connection.registry
+        # As a program does that cannot read the view: the files stay where they are.
+        registry.delete_view("fraud", 1)
+
+        again = create(connect(), 1)
+        version, _ = again.create_training_data()
+
+        assert version == 1
+        assert sorted(os.listdir(root)) == sorted([left, f"fraud_1_1_{again._registry_id[:8]}"])
+
+    def test_deleting_the_view_deletes_what_was_left(self, server, connect, monkeypatch):
+        connection = connect()
+        fv = create(connection, 1)
+        other = connection.create_feature_view("fraud", query(), 2, labels=["is_fraud"])
+        kept, _ = other.create_training_data()
+        self.ended_early(fv, monkeypatch)
+        root = f"{connection.registry.path}/training_data"
+        assert len(os.listdir(root)) == 2
+
+        fv.delete()
+
+        assert os.listdir(root) == [f"fraud_2_{kept}_{other._registry_id[:8]}"]
+
+    def test_clean_deletes_what_was_left(self, server, connect, monkeypatch):
+        connection = connect()
+        fv = create(connection, 1)
+        self.ended_early(fv, monkeypatch)
+
+        hops.FeatureView.clean(connection, "fraud", 1)
+
+        assert os.listdir(f"{connection.registry.path}/training_data") == []
 
 
 class TestClaims:

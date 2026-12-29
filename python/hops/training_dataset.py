@@ -7,6 +7,7 @@ that are written to storage."""
 from __future__ import annotations
 
 import base64
+import os
 import random
 import re
 import uuid
@@ -409,8 +410,6 @@ def _canonical_order(table: pa.Table, identity: Collection[str]) -> list[int]:
 
 
 def _filesystem(location: str) -> tuple[Any, str]:
-    import os
-
     from pyarrow import fs
 
     if "://" in location:
@@ -425,6 +424,33 @@ def check_data_format(data_format: str) -> str:
             f"training data is written as {', '.join(DATA_FORMATS)}, not {data_format!r}"
         )
     return data_format
+
+
+def directory_name(name: str, view_version: int, version: int, identity: str | None) -> str:
+    """The directory of the files of one training dataset version. With
+    `identity`, that of the view in its registry, it is of that view alone: a
+    view made again under the name and version of a deleted one writes
+    elsewhere, also where a write of the old one never finished and left
+    files."""
+    directory = f"{name}_{view_version}_{version}"
+    return directory if identity is None else f"{directory}_{identity[:8]}"
+
+
+def delete_unfinished(location: str, name: str, view_version: int, identity: str | None) -> None:
+    """Deletes the directories under the local directory `location` that a
+    view in a registry wrote training data to. Those of its versions are
+    deleted with them; left are those of a write that ended before its version
+    was kept."""
+    import shutil
+
+    if identity is None or not os.path.isdir(location):
+        return
+    start, end = f"{name}_{view_version}_", f"_{identity[:8]}"
+    for entry in os.listdir(location):
+        if entry.startswith(start) and entry.endswith(end):
+            number = entry[len(start) : -len(end)]
+            if number.isascii() and number.isdigit():
+                shutil.rmtree(os.path.join(location, entry), ignore_errors=True)
 
 
 def write_files(

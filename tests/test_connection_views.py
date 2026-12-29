@@ -6,6 +6,7 @@ its reads. The connection is a real one, to a stand-in for the REST server."""
 import json
 import os
 import time
+import warnings
 from datetime import timedelta
 
 import pytest
@@ -88,6 +89,24 @@ class TestCreate:
             "SELECT COUNT(*) AS `count`, SUM(`amount`) AS `amount_sum` FROM `tx` WHERE "
             "`account_id` = 7 AND `amount` > 0 AND `ts` >= '"
         )
+
+    def test_a_table_of_a_connection_to_another_server_is_warned_of(self, server, requests_in_turn):
+        connection = server.connection()
+        elsewhere = hops.connect("other.example", "app", "secret", database="shop")
+        accounts, _ = tables(elsewhere)
+        same, _ = tables(hops.connect("db.example", "app", "secret", database="shop"))
+        fv = connection.create_feature_view("accounts", accounts.select(["plan"]), 1)
+        quiet = connection.create_feature_view("accounts", same.select(["plan"]), 2)
+
+        server.found({"plan": "gold"})
+        with pytest.warns(UserWarning, match="other.example:4406.*to db.example:4406") as caught:
+            assert fv.get_feature_vector({"account_id": 7}) == ["gold"]
+        assert caught[0].filename == __file__
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for view in (fv, quiet):
+                server.found({"plan": "gold"})
+                assert view.get_feature_vector({"account_id": 7}) == ["gold"]
 
     def test_the_roles_and_the_description_are_the_views(self, server):
         accounts, tx = tables()

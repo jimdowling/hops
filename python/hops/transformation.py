@@ -812,7 +812,9 @@ class Transformations:
                 if name in store:
                     statistics[name] = compute_statistics(store[name])
                 elif source.has(name):
-                    statistics[name] = compute_statistics(table.column(name))
+                    statistics[name] = compute_statistics(
+                        self._statistics_input(stage, name, source, table)
+                    )
                 else:
                     raise TransformationError(
                         f"the data has no column {name!r} to compute the statistics of; its "
@@ -825,6 +827,23 @@ class Transformations:
                 self._run(stage, source, store, False, statistics, context)
         self._set_statistics(statistics)
         return self.statistics
+
+    def _statistics_input(
+        self,
+        stage: Sequence[TransformationFunction],
+        name: str,
+        source: _Source,
+        table: pa.Table,
+    ) -> Any:
+        """The column the statistics of `name` are computed of: as the
+        function that reads them gets it, in the type the feature is declared
+        with, which the data may store in another."""
+        for function in stage:
+            udf = function.udf
+            if name in udf.statistics_features and name in udf.features:
+                kind = self._input_types[function][udf.features.index(name)]
+                return source.values(name, kind, function)
+        return table.column(name)
 
     def apply_rows(
         self,

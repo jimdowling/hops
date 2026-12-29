@@ -182,6 +182,7 @@ class Connection:
             else:
                 host = f"[{host}]"
         self.database = database
+        self._server = f"{host}:{port}"
         self._batch_size = batch_size
         # Imported here so that the rest of the library works without the compiled extension.
         self._native = importlib.import_module("hops._native")

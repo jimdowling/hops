@@ -945,7 +945,7 @@ class FeatureViewOffline:
         query = self._filtered(self.resolved, extra_filter)
         if extras.added:
             query = replace(query, features=(*query.features, *extras.added))
-        return offline.read(
+        table = offline.read(
             query,
             start_time=start_time,
             end_time=end_time,
@@ -953,6 +953,13 @@ class FeatureViewOffline:
             features=[*names, *extras.names],
             snapshots=snapshots,
         )
+        # RonDB stores a boolean as a tinyint and so does the offline copy. An online read
+        # gives True and False for a column that is declared a boolean, and so does this.
+        booleans = {feature.name for feature in query.features if feature.type == "boolean"}
+        for index, column in enumerate(table.schema):
+            if column.name in booleans and pa.types.is_integer(column.type):
+                table = table.set_column(index, column.name, pc.not_equal(table.column(index), 0))
+        return table
 
     def _transformed(
         self,
@@ -1166,7 +1173,11 @@ class FeatureViewOffline:
         dataset.to_dict()
         version = self._claim_training_dataset()
         base, question, options = location.partition("?")
-        directory = f"{base.rstrip('/')}/{self.name}_{self.version}_{version}{question}{options}"
+        directory = (
+            f"{base.rstrip('/')}/"
+            f"{training_dataset.directory_name(self.name, self.version, version, self._identity())}"
+            f"{question}{options}"
+        )
         try:
             dataset = training_dataset.write_files(
                 replace(dataset, version=version, location=directory, data_format=data_format),
@@ -1181,6 +1192,11 @@ class FeatureViewOffline:
             training_dataset.delete_files(dataset)
             raise
         return version, None
+
+    def _identity(self) -> str | None:
+        """What tells this view from another of its name and version in the
+        registry, None for a view that is in none."""
+        return getattr(self, "_registry_id", None)
 
     def _default_location(self) -> str:
         registry = getattr(self.connection, "registry", None)

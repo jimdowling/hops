@@ -120,6 +120,18 @@ class FeatureViewOnline:
                 "the feature view has no connection to read from: make it with a connection, "
                 "or over tables that have one"
             )
+        if self.__dict__.get("_checked_connection") is not connection:
+            self._checked_connection = connection
+            server = getattr(connection, "_server", None)
+            for node in self.resolved.nodes:
+                other = getattr(node.table._connection, "_server", None)
+                if server is not None and other is not None and other != server:
+                    warnings.warn(
+                        f"table {node.table.database}.{node.table.name} was made with a "
+                        f"connection to {other}; the feature view reads all its tables through "
+                        f"its own, to {server}",
+                        stacklevel=4,
+                    )
         return connection
 
     def _read_vectors(

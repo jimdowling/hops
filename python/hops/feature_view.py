@@ -11,7 +11,7 @@ import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from hops import errors
+from hops import errors, training_dataset
 from hops._feature_view_offline import FeatureViewOffline
 from hops._feature_view_online import FeatureViewOnline
 from hops._unsupported import add_unsupported, refuse, reject_unknown
@@ -586,6 +586,9 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         self._in_registry("delete")
         self.delete_all_training_datasets()
         with self._locked() as registry:
+            training_dataset.delete_unfinished(
+                self._default_location(), self._name, self._version, self._registry_id
+            )
             registry.delete_view(self._name, self._version)
 
     @staticmethod
@@ -602,8 +605,6 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
 
         `feature_store_id` is the connection: it stands where Hopsworks takes
         the id of a feature store, which hops has none of."""
-        from hops import training_dataset
-
         needs_registry = getattr(feature_store_id, "_needs_registry", None)
         if needs_registry is None:
             raise TypeError(
@@ -616,6 +617,10 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         if not os.path.isdir(registry.view_directory(name, version)):
             return
         with registry.locked(name, version):
+            identity = (registry.read_view(name, version) or {}).get("id")
+            training_dataset.delete_unfinished(
+                f"{registry.path}/training_data", name, version, identity
+            )
             for number, document in registry.read_training_datasets(name, version).items():
                 if document.get("files"):
                     training_dataset.delete_files(
