@@ -67,11 +67,11 @@ Key = tuple[Any, ...]
 # requests of one vector took 7.5 ms and a batch with a collect over 200
 # entities 223 ms; sent at once, 4 ms and 30 to 50 ms.
 #
-# One less than the idle connections the client keeps open (MAX_IDLE in
-# src/python.rs), since the calling thread sends as well: a request beyond
+# One less than the fewest idle connections a client keeps open (`pool_size`
+# of `hops.connect`), since the calling thread sends as well: a request beyond
 # them opens a connection, with its TLS handshake, that is closed when it is
-# done. With 8 threads a batch of 8 entities with a collect took 45 ms, with 7
-# it takes 2 ms.
+# done. With 8 threads and 8 idle connections a batch of 8 entities with a
+# collect took 45 ms, with 7 it takes 2 ms.
 MAX_PARALLEL = 7
 _pool: ThreadPoolExecutor | None = None
 _pool_lock = threading.Lock()
@@ -161,7 +161,7 @@ class PointRead:
     key_outputs: tuple[tuple[str, int], ...]
     follow: tuple[str, ...] = ()
 
-    @property
+    @cached_property
     def features(self) -> tuple[str, ...]:
         return (*(name for name, _ in self.key_outputs), *(name for name, _ in self.outputs))
 
@@ -243,7 +243,7 @@ class AggregateRead(StatementRead):
 
     outputs: tuple[tuple[str, str, Any], ...]
 
-    @property
+    @cached_property
     def features(self) -> tuple[str, ...]:
         return (*(name for name, _ in self.key_outputs), *(name for name, _, _ in self.outputs))
 
@@ -267,7 +267,7 @@ class CollectRead(StatementRead):
     order_by: str
     ascending: bool
 
-    @property
+    @cached_property
     def features(self) -> tuple[str, ...]:
         return (*(name for name, _ in self.key_outputs), self.feature)
 

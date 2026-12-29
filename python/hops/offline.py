@@ -233,6 +233,7 @@ class CatalogOffline(Offline):
         self._tables = dict(tables or {})
         self._install_extensions = install_extensions
         self._modes: dict[TableKey, str] = {}
+        self._has_refs: bool | None = None
 
     def _open(self, connection: Any) -> None:
         for extension in ("iceberg", "httpfs"):
@@ -309,11 +310,7 @@ class CatalogOffline(Offline):
             if key not in self._modes:
                 columns = {row[0] for row in connection.sql(f"DESCRIBE {name}").fetchall()}
                 self._modes[key] = self._mode(name) if OPERATION in columns else MIRROR
-            # A DuckDB 2 relation has fetchall() only.
-            newest = connection.sql(
-                f"SELECT snapshot_id FROM iceberg_snapshots({name}) "
-                "ORDER BY sequence_number DESC LIMIT 1"
-            ).fetchall()
+            newest = self._current_snapshot(name)
         except duckdb.CatalogException as err:
             raise errors.QueryError(
                 f"table {table.database}.{table.name} has no offline copy at "
@@ -322,6 +319,29 @@ class CatalogOffline(Offline):
         if not newest:
             return Relation(parts, self._modes[key], empty=True)
         return Relation(parts, self._modes[key], int(newest[0][0]))
+
+    def _current_snapshot(self, name: str) -> list[Any]:
+        """The snapshot that the main branch of a table is at, in a list that
+        is empty for a table without one. After a rollback it is not the
+        snapshot with the highest sequence number."""
+        connection = self.connection
+        if self._has_refs is None:
+            # A DuckDB 2 relation has fetchall() only.
+            self._has_refs = bool(
+                connection.sql(
+                    "SELECT 1 FROM duckdb_functions() WHERE function_name = 'iceberg_refs' LIMIT 1"
+                ).fetchall()
+            )
+        if self._has_refs:
+            return connection.sql(
+                f"SELECT snapshot_id FROM iceberg_refs({name}) WHERE name = 'main'"
+            ).fetchall()
+        # A DuckDB without the function: the newest snapshot, which is the current one
+        # of a table that was never rolled back.
+        return connection.sql(
+            f"SELECT snapshot_id FROM iceberg_snapshots({name}) "
+            "ORDER BY sequence_number DESC LIMIT 1"
+        ).fetchall()
 
     def _mode(self, name: str) -> str:
         """The mode of a table with the column `_op`, which every append-mode

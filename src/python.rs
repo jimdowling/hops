@@ -34,7 +34,7 @@ use crate::reply::Field;
 const REQUEST_BYTES: usize = 1024 * 1024;
 /// Half of that: the size at which a batch request is closed.
 const BATCH_BYTES: usize = REQUEST_BYTES / 2;
-const MAX_IDLE: usize = 8;
+const MAX_IDLE: usize = 32;
 
 /// A column as Python gives it: name, kind name, bits, unsigned, precision, scale, and for a
 /// string its character set, empty when not known.

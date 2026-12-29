@@ -160,7 +160,10 @@ class Answer:
 class StandIn:
     """Stands in for a DuckDB connection: records what is executed and answers
     the questions `CatalogOffline.relation` asks. `properties` has those of a
-    table by its name, and None stands for a DuckDB that cannot read them."""
+    table by its name, and None stands for a DuckDB that cannot read them.
+    The snapshots of a table are in the order of their sequence numbers;
+    `current` has the one its main branch is at when that is not the last.
+    `refs` is false for a DuckDB without iceberg_refs."""
 
     class CatalogException(Exception):
         pass
@@ -168,6 +171,8 @@ class StandIn:
     def __init__(self, tables):
         self.tables = tables
         self.properties = {}
+        self.current = {}
+        self.refs = True
         self.executed = []
         self.asked = []
 
@@ -184,10 +189,14 @@ class StandIn:
                 raise self.CatalogException("Table Function does not exist!")
             found = next((p for name, p in self.properties.items() if name in statement), {})
             return Answer(list(found.items()))
+        if "duckdb_functions()" in statement:
+            return Answer([(1,)] if self.refs else [])
         for name, (columns, snapshots) in self.tables.items():
             if name in statement:
                 if statement.startswith("DESCRIBE"):
                     return Answer([(column, "VARCHAR") for column in columns])
+                if "iceberg_refs" in statement:
+                    snapshots = snapshots and [self.current.get(name, snapshots[-1])]
                 return Answer([(snapshots[-1],)] if snapshots else [])
         raise self.CatalogException("Table does not exist!")
 
@@ -337,14 +346,26 @@ class TestCatalogOffline:
         assert offline.relation(owners) == Relation(("lake", "crm", "owners"), MIRROR, 5)
         # A table lakeSync has created and not written to yet has no snapshot.
         assert offline.relation(empty) == Relation(("lake", "shop", "empty"), MIRROR, empty=True)
-        assert stand_in.asked[:3] == [
+        assert stand_in.asked[:4] == [
             'DESCRIBE "lake"."shop"."accounts"',
             'SELECT key, value FROM iceberg_table_properties("lake"."shop"."accounts")',
-            (
-                'SELECT snapshot_id FROM iceberg_snapshots("lake"."shop"."accounts") '
-                "ORDER BY sequence_number DESC LIMIT 1"
-            ),
+            "SELECT 1 FROM duckdb_functions() WHERE function_name = 'iceberg_refs' LIMIT 1",
+            """SELECT snapshot_id FROM iceberg_refs("lake"."shop"."accounts") WHERE name = 'main'""",
         ]
+
+    def test_a_table_that_was_rolled_back_is_read_at_its_current_snapshot(self, stand_in):
+        stand_in.current['"lake"."shop"."accounts"'] = 11
+
+        assert catalog().relation(accounts).snapshot == 11
+
+    def test_a_duckdb_without_refs_reads_the_newest_snapshot(self, stand_in):
+        stand_in.refs = False
+
+        assert catalog().relation(accounts).snapshot == 12
+        assert stand_in.asked[-1] == (
+            'SELECT snapshot_id FROM iceberg_snapshots("lake"."shop"."accounts") '
+            "ORDER BY sequence_number DESC LIMIT 1"
+        )
 
     @pytest.mark.parametrize(
         ("properties", "mode"),

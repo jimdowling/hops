@@ -61,7 +61,7 @@ conn = hops.connect(
 )
 ```
 
-`hops.connect(host, user=None, password=None, database=None, *, port=4406, ca_file=None, verify=True, timeout=30.0, batch_size=256, pool_size=8, max_request_bytes=1048576, registry=None, offline=None)` returns a `Connection`: a pool of connections to one REST server under one login, safe to share between threads.
+`hops.connect(host, user=None, password=None, database=None, *, port=4406, ca_file=None, verify=True, timeout=30.0, batch_size=256, pool_size=32, max_request_bytes=1048576, registry=None, offline=None)` returns a `Connection`: a pool of connections to one REST server under one login, safe to share between threads.
 Nothing is sent until the first operation: `conn.ping()` checks the address, and any table operation checks the login.
 `conn.close()` closes it, as does leaving a `with` block.
 A process started with `fork` gets connections of its own: those of its parent are not used in the child.
@@ -69,7 +69,7 @@ A process started with `fork` gets connections of its own: those of its parent a
 - `database` is where a table given by name alone is looked for.
 - `timeout`, in seconds, bounds each request from connecting to the last byte of its reply.
 - `batch_size` is the most rows one request carries. A call with more rows is sent as several requests.
-- `pool_size` is how many idle connections are kept open, 8 at least. Give the number of threads that share the connection if that is more: a request beyond the pool opens a connection of its own, with its TLS handshake, and closes it again.
+- `pool_size` is how many idle connections are kept open, 8 at least. A connection is opened when a request needs one, so the default costs nothing in a program with one thread. Give the number of threads that share the connection plus 7 if that is more: a request beyond the pool opens a connection of its own, with its TLS handshake, and closes it again. 16 threads with a pool of 8 and replies that take 2 ms opened 80 connections per second; with a pool of 32 they opened 16 in all.
 - `max_request_bytes` is the largest request the server takes, its `REST.MaxHttpReqSize`. A row that needs more raises `ValueError` before it is sent.
 - `host` is a name or an address. The port goes in `port`.
 - `registry` is a directory that keeps feature views: see [Keeping views](#keeping-views).

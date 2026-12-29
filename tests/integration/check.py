@@ -343,13 +343,14 @@ def grants():
 def tls():
     if not VERIFY:
         # The certificate that cannot be verified is refused before anything is sent.
-        refused = raised(hops.UnavailableError, lambda: connect(verify=True, timeout=10).ping())
-        assert refused.status == 0 and "cannot connect" in refused.message
+        # It is no UnavailableError: another attempt meets the same certificate.
+        refused = raised(hops.RonDBError, lambda: connect(verify=True, timeout=10).ping())
+        assert refused.status == 0 and "was not accepted" in refused.message
         print(f"    a verified connection: {refused.message.partition(': ')[2]}")
     elif CA_FILE is not None:
         # The certificate is from a private authority: the built-in ones do not know it.
-        unknown = raised(hops.UnavailableError, lambda: connect(ca_file=None, timeout=10).ping())
-        assert unknown.status == 0 and "cannot connect" in unknown.message
+        unknown = raised(hops.RonDBError, lambda: connect(ca_file=None, timeout=10).ping())
+        assert unknown.status == 0 and "was not accepted" in unknown.message
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         hops.connect(HOST, USER, PASSWORD, DATABASE, port=PORT, verify=False).ping()

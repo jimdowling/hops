@@ -66,7 +66,7 @@ def connect(
     verify: bool = True,
     timeout: float = 30.0,
     batch_size: int = 256,
-    pool_size: int = 8,
+    pool_size: int = 32,
     max_request_bytes: int = 1024 * 1024,
     registry: str | os.PathLike[str] | None = None,
     offline: Offline | None = None,
@@ -88,9 +88,11 @@ def connect(
     `timeout`, in seconds, bounds each request from connecting to the last byte of its reply.
     A call with many rows is sent `batch_size` rows at a time.
 
-    `pool_size` is how many idle connections are kept open, 8 at least. Give the number of
-    threads that share the connection if that is more: a request beyond the pool opens a
-    connection of its own, with its TLS handshake, and closes it again. `max_request_bytes`
+    `pool_size` is how many idle connections are kept open, 8 at least. A connection is
+    opened when a request needs one, so the default of 32 costs nothing in a program with
+    one thread. Give the number of threads that share the connection plus 7 if that is
+    more: a request beyond the pool opens a connection of its own, with its TLS handshake,
+    and closes it again. `max_request_bytes`
     is the largest request the server takes, its `REST.MaxHttpReqSize`; a row that needs more
     raises ValueError before it is sent.
 
@@ -147,7 +149,7 @@ class Connection:
         verify: bool,
         timeout: float,
         batch_size: int,
-        pool_size: int = 8,
+        pool_size: int = 32,
         max_request_bytes: int = 1024 * 1024,
     ):
         if not host:

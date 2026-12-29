@@ -28,6 +28,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from graphlib import CycleError, TopologicalSorter
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -489,6 +490,8 @@ class Transformations:
         """Binds the functions. Done again when the statistics change, where
         the outputs of a function depend on them."""
         transformation_functions, on_demand_functions = self._given
+        # A new one: a copy that `bound` made shares the old one with its original.
+        self._layouts: dict[tuple[tuple[str, ...], bool, bool], tuple[str, ...]] = {}
         on_demand = [_bind(function, ON_DEMAND) for function in on_demand_functions]
         model_dependent = [
             _bind(function, MODEL_DEPENDENT, self._statistics)
@@ -681,6 +684,16 @@ class Transformations:
         Without `transform` the model-dependent functions do not run, and
         without `on_demand` the on-demand ones do not.
         """
+        # An online read asks this for every vector, with the same names.
+        key = (tuple(names), transform, on_demand)
+        known = self._layouts.get(key)
+        if known is None:
+            if len(self._layouts) >= 64:
+                self._layouts.clear()
+            known = self._layouts[key] = tuple(self._columns(names, transform, on_demand))
+        return list(known)
+
+    def _columns(self, names: Sequence[str], transform: bool, on_demand: bool) -> list[str]:
         if transform:
             for function in self._serving.functions:
                 if function.needs_categories:
@@ -862,6 +875,21 @@ class Transformations:
         store: Mapping[str, pa.Array],
     ) -> list[dict[str, Any]]:
         values = {name: store[name].to_pylist() for name in columns if name in store}
+        kept = [name for name in columns if name not in values]
+        # The layout of an online read: what was read, then what was computed.
+        if parameters is None and len(kept) > 1 and columns[: len(kept)] == kept:
+            read = itemgetter(*kept)
+            computed = [(name, values[name]) for name in columns[len(kept) :]]
+            try:
+                result = [dict(zip(kept, read(row))) for row in rows]
+            except KeyError:
+                # A row without one of the columns has None for it, below.
+                pass
+            else:
+                for name, column in computed:
+                    for row, value in zip(result, column):
+                        row[name] = value
+                return result
         result = []
         for index, row in enumerate(rows):
             given = parameters[index] if parameters is not None else {}
