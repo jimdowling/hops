@@ -4,6 +4,7 @@
 
 import sys
 import warnings
+from typing import Any
 
 
 class RonDBError(Exception):
@@ -16,6 +17,10 @@ class RonDBError(Exception):
         # For a write of several rows of which some failed: (position, status)
         # of each failed row. Empty when the request failed as a whole.
         self.failed: list[tuple[int, int]] = []
+
+    # An exception is pickled as its class and `args`, which hold only the text.
+    def __reduce__(self) -> tuple[Any, ...]:
+        return type(self), (self.status, self.message), self.__dict__
 
 
 class AuthError(RonDBError):
