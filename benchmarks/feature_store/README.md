@@ -1,15 +1,15 @@
 # Feature store benchmark: RonDB and Databricks Lakebase
 
-Online feature store requests, measured on RonDB through the `hops` library and on Databricks Lakebase (Postgres 17) through `psycopg`. Run on 2026-12-26. Every measured level is a line of JSON in `results/`; `report.py` prints them as a table.
+Online feature store requests, measured on RonDB through the `hops` library and on Databricks Lakebase (Postgres 17) through `psycopg`. Lakebase was measured on 2026-12-26 and RonDB on 2026-12-29. Every measured level is a line of JSON in `results/`; `report.py` prints them as a table.
 
 ## Summary
 
 **Same price ($3.92 per hour for RonDB, $4.42 for Lakebase; AWS on-demand and Databricks list prices).** Two copies of the data on RonDB, one on Lakebase.
 
-- The workloads are 28 different ones. RonDB has the higher peak throughput in 26: 2.7 times for single vectors, 1.9 to 3.9 times for aggregates over up to 250 rows, 1.3 to 1.6 times for batches of whole rows. Lakebase is 5 to 7 percent ahead in the other two.
-- At 128 clients RonDB has the lower p99 in 24 of 28 workloads. A single vector takes 1.2 ms, against 7.7 ms. At 256 clients it has the lower p99 in 18 of 28, at 512 clients in 14 of the 25 measured on both. With each system at its own peak, RonDB has it in 10 of 28.
-- Lakebase has the lower p99 at 128 clients for aggregates over 1,000 and 10,000 rows, and for those with a filter that half of the rows pass.
-- RonDB uses 98 vCPUs, Lakebase about 16. Per vCPU RonDB reaches 15 to 64 percent of the peak throughput of Lakebase, per dollar 1.1 to 4.4 times. These results do not show which is faster on equal hardware.
+- The workloads are 28 different ones. RonDB has the higher peak throughput in 26: 4.4 to 5.0 times for reads of a single row, 1.9 to 3.7 times for aggregates over up to 250 rows, 1.3 to 1.7 times for batches of whole rows. Lakebase is 7 and 3 percent ahead in the other two.
+- At 128 clients RonDB has the lower p99 in 21 of 28 workloads. A single vector takes 1.0 ms, against 7.7 ms. At 256 clients it has the lower p99 in 15 of 28, at 512 clients in 12 of the 25 measured on both. With each system at its own peak, RonDB has it in 10 of 28.
+- Lakebase has the lower p99 at 128 clients for aggregates over 1,000 and 10,000 rows, for those with a filter that half of the rows pass, for batches of 500 whole rows and for batches of 100 rows with 4 columns. For the newest events with a filter that 1 percent pass the two are equal (67.2 and 67.4 ms).
+- RonDB uses 98 vCPUs, Lakebase about 16. Per vCPU RonDB reaches 15 to 82 percent of the peak throughput of Lakebase, per dollar 1.1 to 5.6 times. These results do not show which is faster on equal hardware.
 
 ## Workloads
 
@@ -18,7 +18,7 @@ Online feature store requests, measured on RonDB through the `hops` library and 
 | Workload | Request |
 |---|---|
 | `vector` | The 64 features of one customer |
-| `batch` | The 64 features of `b` customers in one call. `hops` sends at most 256 rows per HTTP request, so `b=500` is two requests. They went one after the other in the version measured here |
+| `batch` | The 64 features of `b` customers in one call. `hops` sends at most 256 rows per HTTP request, so `b=500` is two requests, sent at the same time |
 | `projection` | `c` of the 64 features of `b` customers |
 | `latest` | The newest `n` events of a customer |
 | `aggregate` | Count, sum, minimum, maximum and average over the newest `n` events of a customer |
@@ -36,7 +36,7 @@ Projection, limit, filter and aggregation run in the store on both systems. RonD
 
 ## The same price: RonDB on Graviton and Lakebase
 
-The nearest RonDB setup below the list price of a Lakebase compute of 64 CU, both in one availability zone of AWS us-west-2. 2026-12-26.
+The nearest RonDB setup below the list price of a Lakebase compute of 64 CU, both in one availability zone of AWS us-west-2. The RonDB machines were created again for the run of 2026-12-29. Lakebase was not measured again: its clients used at most 14 percent of their CPUs.
 
 | | RonDB | Lakebase |
 |---|---|---|
@@ -48,7 +48,7 @@ The nearest RonDB setup below the list price of a Lakebase compute of 64 CU, bot
 | Copies of the data in the store | Two, on two machines | One; a standby is another compute at the same price |
 | CPU | Graviton4 (Neoverse V2) | aarch64, model not visible |
 | Version | RonDB 26.10.3; REST server built from the RONDB-1203 branch | Postgres 17 |
-| Clients | Six c8g.4xlarge | The same six |
+| Clients | Six c8g.4xlarge | Six c8g.4xlarge |
 
 - The prices are on-demand list prices of the region on the day of the run. They leave out storage, network traffic and the clients. The price of Lakebase includes its machines. Promotions and reservations are left out on both sides.
 - The setup spends its money on more and cheaper vCPUs: 6 times as many as Lakebase. The 98 include the REST servers, the management server and MySQL.
@@ -59,46 +59,45 @@ The nearest RonDB setup below the list price of a Lakebase compute of 64 CU, bot
 
 p99 in ms and, in brackets, requests per second. `projection c=64` sends the same requests as `vector` (`b=1`) and `batch b=100` (`b=100`). It is a second measurement of them and is left out of the counts in the summary.
 
-| Workload | RonDB, 128 clients | Lakebase, 128 clients | RonDB peak requests/s | Lakebase peak requests/s | Ratio of the peaks | RonDB peak with a fifth REST server |
+| Workload | RonDB, 128 clients | Lakebase, 128 clients | RonDB peak requests/s | Lakebase peak requests/s | Ratio of the peaks | Client CPU at the RonDB peak |
 |---|---|---|---|---|---|---|
-| vector | 1.2 (177,998) | 7.7 (45,800) | 362,651 | 135,554 | 2.7 | 364,873 |
-| batch b=50 | 5.3 (37,030) | 11.2 (26,671) | 51,104 | 31,156 | 1.6 | 50,220 |
-| batch b=100 | 9.8 (20,989) | 15.9 (18,053) | 25,498 | 18,214 | 1.4 | 25,361 |
-| batch b=250 | 22.4 (9,369) | 34.4 (8,055) | 10,672 | 8,138 | 1.3 | 10,510 |
-| batch b=500 | 42.9 (4,627) | 64.7 (4,215) | 5,370 | 4,227 | 1.3 | 5,330 |
-| latest n=50 | 1.3 (141,091) | 6.2 (49,582) | 303,626 | 127,222 | 2.4 | 326,859 |
-| latest n=100 | 1.6 (106,492) | 7.3 (45,455) | 202,102 | 105,544 | 1.9 | 221,767 |
-| latest n=250 | 2.6 (63,833) | 8.4 (39,690) | 105,748 | 70,230 | 1.5 | 109,761 |
-| latest n=500 | 6.8 (30,848) | 9.3 (33,091) | 43,811 | 46,741 | 0.9 | 43,802 |
-| aggregate n=50 | 1.1 (185,366) | 6.1 (53,447) | 542,884 | 138,683 | 3.9 | 656,980 |
-| aggregate n=100 | 1.2 (167,595) | 8.4 (45,831) | 411,541 | 123,920 | 3.3 | 417,189 |
-| aggregate n=250 | 2.4 (116,277) | 7.2 (48,968) | 191,758 | 100,053 | 1.9 | 191,704 |
-| aggregate n=500 | 4.9 (70,003) | 7.5 (48,147) | 108,168 | 75,113 | 1.4 | 106,008 |
-| aggregate n=1000 | 9.2 (40,591) | 7.9 (41,712) | 56,451 | 51,461 | 1.1 | 54,558 |
-| aggregate n=10000 | 150.8 (4,990) | 84.6 (4,535) | 5,836 | 4,535 | 1.3 | 5,787 |
-| filter_aggregate n=1000 pct=1 | 5.0 (64,812) | 6.8 (46,374) | 83,719 | 60,082 | 1.4 | 82,888 |
-| filter_aggregate n=1000 pct=10 | 5.4 (61,067) | 6.4 (47,548) | 77,077 | 59,669 | 1.3 | 77,211 |
-| filter_aggregate n=1000 pct=50 | 7.5 (48,349) | 6.5 (45,818) | 67,759 | 52,434 | 1.3 | 65,299 |
-| filter_aggregate n=10000 pct=1 | 55.9 (8,572) | 71.9 (5,194) | 9,252 | 5,194 | 1.8 | 8,992 |
-| filter_aggregate n=10000 pct=10 | 69.4 (7,980) | 75.0 (5,065) | 8,684 | 5,065 | 1.7 | 8,667 |
-| filter_aggregate n=10000 pct=50 | 105.3 (6,074) | 82.8 (4,625) | 6,805 | 4,625 | 1.5 | 6,795 |
-| filter_latest pct=1 | 54.0 (8,648) | 67.2 (5,363) | 9,291 | 5,363 | 1.7 | 9,159 |
-| filter_latest pct=10 | 5.5 (54,787) | 7.2 (42,054) | 68,376 | 53,301 | 1.3 | 72,454 |
-| filter_latest pct=50 | 1.8 (102,264) | 7.0 (47,848) | 199,169 | 91,643 | 2.2 | 205,001 |
-| projection c=4 b=1 | 1.1 (195,388) | 7.3 (47,980) | 454,301 | 169,583 | 2.7 | 461,925 |
-| projection c=4 b=100 | 8.6 (27,354) | 9.6 (28,990) | 28,216 | 29,538 | 1.0 | 28,434 |
-| projection c=16 b=1 | 1.2 (191,755) | 6.5 (53,336) | 431,704 | 161,428 | 2.7 | 435,857 |
-| projection c=16 b=100 | 7.4 (27,166) | 13.1 (23,610) | 28,138 | 25,206 | 1.1 | 27,627 |
-| projection c=64 b=1 | 1.2 (173,460) | 6.9 (47,277) | 359,849 | 135,000 | 2.7 | 364,594 |
-| projection c=64 b=100 | 9.8 (20,908) | 16.8 (17,610) | 25,656 | 18,305 | 1.4 | 25,175 |
+| vector | 1.0 (221,636) | 7.7 (45,800) | 596,882 | 135,554 | 4.4 | 81% |
+| batch b=50 | 6.9 (47,834) | 11.2 (26,671) | 53,884 | 31,156 | 1.7 | 29% |
+| batch b=100 | 8.7 (25,256) | 15.9 (18,053) | 26,179 | 18,214 | 1.4 | 24% |
+| batch b=250 | 22.1 (10,426) | 34.4 (8,055) | 10,854 | 8,138 | 1.3 | 21% |
+| batch b=500 | 69.9 (5,169) | 64.7 (4,215) | 5,352 | 4,227 | 1.3 | 24% |
+| latest n=50 | 1.2 (162,744) | 6.2 (49,582) | 300,704 | 127,222 | 2.4 | 60% |
+| latest n=100 | 1.4 (128,741) | 7.3 (45,455) | 214,652 | 105,544 | 2.0 | 59% |
+| latest n=250 | 2.6 (77,374) | 8.4 (39,690) | 116,242 | 70,230 | 1.7 | 55% |
+| latest n=500 | 6.1 (35,524) | 9.3 (33,091) | 43,807 | 46,741 | 0.9 | 37% |
+| aggregate n=50 | 1.0 (202,248) | 6.1 (53,447) | 510,419 | 138,683 | 3.7 | 67% |
+| aggregate n=100 | 1.3 (177,409) | 8.4 (45,831) | 419,235 | 123,920 | 3.4 | 54% |
+| aggregate n=250 | 2.4 (120,044) | 7.2 (48,968) | 184,733 | 100,053 | 1.8 | 23% |
+| aggregate n=500 | 4.9 (69,734) | 7.5 (48,147) | 105,680 | 75,113 | 1.4 | 13% |
+| aggregate n=1000 | 9.0 (40,699) | 7.9 (41,712) | 53,790 | 51,461 | 1.0 | 6% |
+| aggregate n=10000 | 246.0 (4,648) | 84.6 (4,535) | 5,683 | 4,535 | 1.3 | 1% |
+| filter_aggregate n=1000 pct=1 | 5.3 (61,178) | 6.8 (46,374) | 77,723 | 60,082 | 1.3 | 10% |
+| filter_aggregate n=1000 pct=10 | 5.6 (58,529) | 6.4 (47,548) | 73,188 | 59,669 | 1.2 | 8% |
+| filter_aggregate n=1000 pct=50 | 7.1 (48,208) | 6.5 (45,818) | 62,582 | 52,434 | 1.2 | 7% |
+| filter_aggregate n=10000 pct=1 | 58.1 (7,891) | 71.9 (5,194) | 8,554 | 5,194 | 1.6 | 1% |
+| filter_aggregate n=10000 pct=10 | 59.9 (7,437) | 75.0 (5,065) | 8,099 | 5,065 | 1.6 | 1% |
+| filter_aggregate n=10000 pct=50 | 83.4 (6,000) | 82.8 (4,625) | 6,580 | 4,625 | 1.4 | 1% |
+| filter_latest pct=1 | 67.4 (7,915) | 67.2 (5,363) | 8,547 | 5,363 | 1.6 | 2% |
+| filter_latest pct=10 | 5.8 (54,592) | 7.2 (42,054) | 67,649 | 53,301 | 1.3 | 16% |
+| filter_latest pct=50 | 1.6 (119,883) | 7.0 (47,848) | 207,598 | 91,643 | 2.3 | 55% |
+| projection c=4 b=1 | 1.0 (246,534) | 7.3 (47,980) | 847,359 | 169,583 | 5.0 | 82% |
+| projection c=4 b=100 | 13.5 (27,543) | 9.6 (28,990) | 28,614 | 29,538 | 1.0 | 9% |
+| projection c=16 b=1 | 1.0 (248,717) | 6.5 (53,336) | 778,792 | 161,428 | 4.8 | 83% |
+| projection c=16 b=100 | 11.3 (27,145) | 13.1 (23,610) | 28,314 | 25,206 | 1.1 | 13% |
+| projection c=64 b=1 | 1.0 (220,885) | 6.9 (47,277) | 576,251 | 135,000 | 4.3 | 77% |
+| projection c=64 b=100 | 8.8 (25,075) | 16.8 (17,610) | 26,610 | 18,305 | 1.5 | 24% |
 
-- **Key reads, newest events and aggregates over up to 250 rows:** RonDB has 1.9 to 3.9 times the peak for single vectors, aggregates and the newest 50 and 100 events, and 1.5 times for the newest 250. At 128 clients its p99 is 1.1 to 2.6 ms, against 6.1 to 8.4 ms.
-- **Aggregates over 500 and 1,000 rows:** 1.4 and 1.1 times the peak. Over 1,000 rows Lakebase has the lower p99 at 128 clients, 7.9 against 9.2 ms.
-- **10,000 rows per request:** RonDB has 1.3 to 1.8 times the peak. Lakebase has the lower p99 at 128 clients when all or half of the rows count, 85 against 151 ms without a filter. RonDB has it when 1 or 10 percent do.
-- **Batches of whole rows:** 1.3 to 1.6 times the peak. RonDB has the lower p99 from 32 to 512 clients at every level measured on both. At 8 clients Lakebase has it for 250 and 500 rows, 9.5 against 11.8 ms and 15.2 against 23.3 ms. At its peak RonDB has a p99 of 47 ms for 100 rows and 541 ms for 500, Lakebase 34 and 129 ms, with fewer clients. The clients used 85 to 92 percent of their CPUs there, so the servers were not at their limit: see [Where the client is the limit](#where-the-client-is-the-limit).
-- **Lakebase is ahead** in peak throughput for the newest 500 events and for batches of 100 rows with 4 columns, by 7 and 5 percent.
-- **The peaks have different latencies.** At its peak of 135,554 vectors/s Lakebase had a p99 of 73 ms, at 87,186/s one of 7.8 ms. RonDB had 3.4 ms at 362,651/s. For aggregates over 100 rows or more it is the other way round: over 10,000 rows RonDB had 795 ms at its peak, Lakebase 85 ms. `report.py` prints every level.
-- **A fifth REST server** ($4.56 per hour, 114 vCPUs) raises the peaks of the newest events by up to 10 percent and that of aggregates over 50 rows by 21 percent. Elsewhere the difference is within the variation between runs: large aggregates are limited by the data nodes, vectors by the clients.
+- **Single rows, newest events and aggregates over up to 250 rows:** RonDB has 4.4 to 5.0 times the peak for single rows, 1.9 to 3.7 times for the aggregates, and 2.4, 2.0 and 1.7 times for the newest 50, 100 and 250 events. At 128 clients its p99 is 1.0 to 2.6 ms, against 6.1 to 8.4 ms.
+- **Aggregates over 500 and 1,000 rows:** 1.4 and 1.05 times the peak. Over 1,000 rows Lakebase has the lower p99 at 128 clients, 7.9 against 9.0 ms.
+- **10,000 rows per request:** RonDB has 1.3 to 1.6 times the peak. At 128 clients Lakebase has the lower p99 without a filter, 85 against 246 ms, and by less than 1 ms when half of the rows count. RonDB has it when 1 or 10 percent do.
+- **Batches of whole rows:** 1.3 to 1.7 times the peak. At 8 and 32 clients the p99 of RonDB is 38 to 75 percent lower, for 500 rows 7.6 against 15.2 ms and 11.3 against 28.4 ms. From 128 clients on Lakebase has it for 500 rows, 65 against 70 ms.
+- **Lakebase is ahead** in peak throughput for the newest 500 events and for batches of 100 rows with 4 columns, by 7 and 3 percent.
+- **The peaks have different latencies.** At its peak of 135,554 vectors/s Lakebase had a p99 of 73 ms, at 87,186/s one of 7.8 ms. RonDB had 10.5 ms at 596,882/s and 2.9 ms at 510,689/s. For large aggregates it is the other way round: over 10,000 rows RonDB had 730 ms at its peak, Lakebase 85 ms. `report.py` prints every level.
 
 ```bash
 python report.py --levels 8,32,128,256,512,1024 rondb_aws98.jsonl lakebase_aws.jsonl
@@ -106,55 +105,51 @@ python report.py --levels 8,32,128,256,512,1024 rondb_aws98.jsonl lakebase_aws.j
 
 ### What the client costs
 
-The first run used an earlier `hops` and a fifth REST server. In batches of whole rows its clients used 92 percent of their CPUs while the REST servers used 30 percent. `hops` now decodes a reply straight into the values of its columns, which takes 2.5 ms of CPU instead of 4.7 ms for 100 rows of 64 features. Peak batches per second:
+A first run on 2026-12-26 had an earlier `hops`, whose clients used 80 to 97 percent of their CPUs at the peaks of the vectors, batches and newest events. `hops` now reads a reply in one pass, makes the vectors of a view over one table without a dict per row, and sends the requests of a batch above 256 rows at the same time. Both versions in turn on the servers of 2026-12-29, p99 in ms and, in brackets, requests per second:
 
-| Rows per batch | `hops` before | `hops` after | Lakebase |
-|---|---|---|---|
-| 50 | 31,701 | 50,220 | 31,156 |
-| 100 | 16,026 | 25,361 | 18,214 |
-| 250 | 6,728 | 10,510 | 8,138 |
-| 500 | 3,377 | 5,330 | 4,227 |
+| Workload | Clients | `hops` before | `hops` now | Ratio of the rates | Client CPU before | Now |
+|---|---|---|---|---|---|---|
+| vector | 128 | 1.2 (177,040) | 1.0 (214,958) | 1.21 | 38% | 19% |
+| vector | 512 | 4.2 (308,942) | 3.0 (485,043) | 1.57 | 85% | 56% |
+| projection c=4 b=1 | 128 | 1.0 (209,279) | 0.9 (249,794) | 1.19 | 30% | 14% |
+| projection c=4 b=1 | 512 | 3.0 (412,335) | 2.1 (647,362) | 1.57 | 82% | 51% |
+| projection c=4 b=100 | 128 | 8.8 (27,421) | 10.0 (27,739) | 1.01 | 27% | 8% |
+| projection c=4 b=100 | 512 | 55.8 (28,575) | 60.5 (28,760) | 1.01 | 32% | 9% |
+| batch b=50 | 128 | 5.8 (35,308) | 4.1 (48,746) | 1.38 | 65% | 24% |
+| batch b=50 | 512 | 27.5 (47,112) | 32.6 (52,013) | 1.10 | 92% | 28% |
+| batch b=100 | 128 | 10.7 (19,841) | 9.0 (25,225) | 1.27 | 71% | 21% |
+| batch b=100 | 512 | 52.3 (24,015) | 63.0 (26,280) | 1.09 | 92% | 24% |
+| batch b=250 | 128 | 24.1 (8,976) | 23.9 (10,273) | 1.14 | 77% | 20% |
+| batch b=250 | 512 | 114.0 (9,805) | 153.2 (11,095) | 1.13 | 88% | 22% |
+| batch b=500 | 128 | 45.5 (4,441) | 58.8 (5,258) | 1.18 | 74% | 22% |
+| batch b=500 | 512 | 209.8 (5,086) | 273.5 (5,469) | 1.08 | 89% | 24% |
+| latest n=50 | 128 | 1.3 (144,663) | 1.2 (163,056) | 1.13 | 36% | 24% |
+| latest n=50 | 512 | 3.6 (274,074) | 4.6 (278,967) | 1.02 | 82% | 51% |
+| latest n=100 | 128 | 1.6 (110,051) | 1.4 (129,135) | 1.17 | 44% | 28% |
+| latest n=100 | 512 | 5.1 (191,732) | 6.5 (197,391) | 1.03 | 89% | 50% |
+| latest n=500 | 128 | 6.7 (30,956) | 6.1 (35,492) | 1.15 | 49% | 26% |
+| latest n=500 | 512 | 25.0 (43,799) | 25.8 (43,805) | 1.00 | 74% | 35% |
+| aggregate n=50 | 128 | 1.1 (196,682) | 1.1 (198,035) | 1.01 | 18% | 16% |
+| aggregate n=50 | 512 | 2.8 (427,697) | 2.8 (430,176) | 1.01 | 54% | 48% |
+| aggregate n=1000 | 128 | 8.9 (40,940) | 9.0 (41,078) | 1.00 | 4% | 3% |
+| aggregate n=1000 | 512 | 112.8 (54,653) | 113.4 (54,365) | 0.99 | 7% | 6% |
 
-Single vectors rose from 332,194 to 364,873/s. In the column with a fifth REST server, `aggregate`, `filter_aggregate` and `filter_latest` are from the first run and the others from the second.
+The means of two runs of 8 seconds, whose rates differ by up to 4.3 percent, and one run for `batch` with 50 and 250 rows and `latest` with 50 and 500.
 
-### Where the client is the limit
+- **The client was the limit for single rows.** Their peaks are 1.6 to 1.9 times those of the first run. Now the REST servers use about 90 percent of their CPUs there, and the clients 77 to 83 percent.
+- **For batches and the newest events the servers were near their limit too.** Their peaks rise by at most 10 percent over the first run, though the clients use far less CPU. For the newest 50 and 100 events the REST servers and the data nodes use about 90 percent of their CPUs.
+- **Batches stop at 2.6 to 2.9 million rows/s**, with 50 to 500 rows and with 4 to 64 columns. The data nodes use 51 to 57 percent of their CPUs there.
+- **When the servers are full, a faster client raises the p99** of batches and of the newest events. Two requests at the same time add to it for 500 rows. With 8 clients they lower it from 23.3 to 7.6 ms.
+- Large aggregates and filters were 1 to 8 percent slower on the machines of 2026-12-29 than on those of the first run. The client hardly matters there: the machines and the build of the REST server are other ones.
 
-`client_cpu` in the results says how much of the 96 vCPUs of the six client machines the RonDB runs used at their peak:
-
-| Workload | Client CPU at the peak |
-|---|---|
-| latest n=50, 100 and 250, filter_latest pct=50 | 93 to 97% |
-| batches of 50 to 500 whole rows | 88 to 91% |
-| vector, projection b=1 | 80 to 85% |
-| latest n=500 | 73% |
-| aggregate n=50, n=100 | 70%, 52% |
-| projection b=100 with c=16, c=4 | 40%, 26% |
-| filter_latest pct=10 | 28% |
-| aggregate n=250 and more, all filter_aggregate, filter_latest pct=1 | 1 to 22% |
-
-In the first three lines the clients were at or near their limit, so those peaks are lower bounds of what the servers can do. In the last three the client is not the limit. Lakebase runs used at most 14% of the client CPUs.
-
-`hops` has been changed since, and **the tables above have not been measured again**. It reads a reply in one pass, makes the vectors of a view over one table without a dict per row, and sends the requests of a batch above 256 rows at the same time. CPU time of the client per request before and after, on one core of an x86_64 laptop against a local server that sends stored replies over TLS (lowest of three runs):
-
-| Request | Before, us | After, us | Ratio |
-|---|---|---|---|
-| vector | 151 | 61 | 2.5 |
-| projection c=4 b=1 | 91 | 34 | 2.7 |
-| projection c=4 b=100 | 626 | 173 | 3.6 |
-| batch b=50 | 1,216 | 327 | 3.7 |
-| batch b=100 | 2,217 | 595 | 3.7 |
-| batch b=250 | 5,745 | 1,402 | 4.1 |
-| batch b=500 | 11,096 | 3,088 | 3.6 |
-| latest n=50 | 141 | 85 | 1.7 |
-| latest n=100 | 247 | 116 | 2.1 |
-| latest n=500 | 1,022 | 364 | 2.8 |
-| aggregate n=50 | 61 | 50 | 1.2 |
-
-These are times of the client alone. They do not say what throughput the servers then reach.
+```bash
+python report.py --levels 128,512 rondb_aws98_clients.jsonl
+python report.py --levels 8,32,128,512 rondb_aws98_old_client.jsonl rondb_aws98.jsonl
+```
 
 ### Partitions
 
-The same events partitioned by their whole primary key (`spread`, 16 partitions), with five REST servers:
+The same events partitioned by their whole primary key (`spread`, 16 partitions), with five REST servers and the earlier `hops`, on 2026-12-26:
 
 | Workload | One partition: 32 clients | 128 clients | Spread: 32 clients | 128 clients |
 |---|---|---|---|---|
@@ -170,7 +165,7 @@ Spreading helps aggregates over 10,000 rows at low concurrency. It costs the new
 
 RonDB has threads for transactions (`tc`), data (`ldm`), receiving, sending, and file I/O, which `ThreadConfig` counts and binds to CPUs.
 
-Each data node has a machine with 16 vCPUs to itself, in the AWS setup with five REST servers. The automatic configuration makes 8 `ldm`, 4 `tc`, 2 receive, 1 send and 1 main thread. One run each, p99 in ms (requests/s):
+Each data node has a machine with 16 vCPUs to itself, in the AWS setup with five REST servers and the earlier `hops`, on 2026-12-26. The automatic configuration makes 8 `ldm`, 4 `tc`, 2 receive, 1 send and 1 main thread. One run each, p99 in ms (requests/s):
 
 | Workload | Clients | Automatic | 2 send, 2 receive | 2 send, 3 receive | 15 combined |
 |---|---|---|---|---|---|
@@ -193,6 +188,7 @@ In batches of 100 rows with 4 columns the `ldm`, `tc` and receive threads were e
 ## Limits of these results
 
 - One run per level on each system. Differences of a few percent are within the variation between runs.
+- RonDB and Lakebase were measured three days apart.
 - The systems have different numbers of CPUs, 98 and about 16, and different processors.
 - Lakebase was measured with one compute size and its default server settings, which cannot all be changed: shared buffers are about 1 GB at every size. The benchmark sets `plan_cache_mode = force_generic_plan` in its sessions.
 - `hops` is measured with its default settings. It is a client over HTTP with JSON replies, `psycopg` one with a binary protocol.
