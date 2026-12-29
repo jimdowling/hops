@@ -267,6 +267,15 @@ class TestBackendStatements:
             lambda found: found[1] + same + found[2],
             expected,
         )
+        if name.endswith("_duckdb"):
+            # DEVIATIONS.md, "Offline": the newest row of a plain join is picked by an ASOF
+            # join where the backend ranks the rows of a join on a range.
+            expected = re.sub(
+                r", RANK\(\) OVER \(PARTITION BY [^()]*\) AS pit_rank_hopsworks (FROM .*?) "
+                r'(INNER|LEFT) JOIN (.*?\) AS NA) WHERE "pit_rank_hopsworks" = 1',
+                r" \1 ASOF \2 JOIN \3",
+                expected,
+            )
         statement = GOLDEN[name]().replace("\n", " ")
 
         if statement != expected:

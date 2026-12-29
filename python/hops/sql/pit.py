@@ -19,6 +19,8 @@ from the timeline of the labels when the join is on its entity key, and
 through its running window otherwise. An aggregate with a window or a
 time-to-live joined to the root is computed by the windowed timeline, which
 only the rank form has: such a query takes the rank form in every dialect.
+Its plain joins are then ASOF joins inside their WITH queries where the
+engine has them, without a rank.
 """
 
 from __future__ import annotations
@@ -253,6 +255,13 @@ class _RankForm:
         quote = self.dialect.quote
         return [self.dialect.alias(column.expression, quote(column.alias)) for column in columns]
 
+    def picks_newest(self) -> bool:
+        """Whether the engine picks the newest row of a plain join itself, with
+        an ASOF join. The join on a range that the rank is taken over pairs
+        every row of the root with every older row of its entity, and its
+        time grows with the square of the rows that one entity has."""
+        return self.dialect.asof_join
+
     def rank(self, partition: Sequence[str], newest: ResolvedNode) -> str:
         over = (
             f"RANK() OVER (PARTITION BY {', '.join(partition)} "
@@ -319,6 +328,7 @@ class _RankForm:
             self.add(name, timeline, ranked=False)
             return
         per_label = history.reads_per_label(ctx, join)
+        asof = self.picks_newest() and not per_label
         right_columns = self.exposed(right)
         if self.query.convention is AliasConvention.PERSISTED:
             # A stored view lists the features of both tables in the view's order.
@@ -335,7 +345,7 @@ class _RankForm:
         on = [f"{self.quoted(root, time)} >= {ctx.column(right.event_time)}"]
         if per_label:
             on.append(history.label_time_condition(ctx, join))
-        else:
+        elif not asof:
             partition = [*(self.quoted(root, key) for key in keys), self.quoted(root, time)]
             select.append(self.rank(partition, right))
         # An inner join drops the root rows whose match had expired.
@@ -352,11 +362,11 @@ class _RankForm:
             clauses(
                 f"SELECT {', '.join(select)}",
                 f"FROM {source}",
-                f"{join.type} JOIN {_relation(ctx, right, join, per_label)} ON "
-                + on_condition(ctx, join, *on),
+                f"{'ASOF ' if asof else ''}{join.type} JOIN "
+                f"{_relation(ctx, right, join, per_label)} ON " + on_condition(ctx, join, *on),
                 where,
             ),
-            ranked=not per_label,
+            ranked=not (per_label or asof),
         )
 
     def chain(self, join: ResolvedJoin | None, branch: int) -> tuple[str, str]:
@@ -406,15 +416,20 @@ class _RankForm:
                 *(f"{left} = {ctx.column(key.right)}" for left, key in zip(left_keys, step.on)),
                 f"{left_time} >= {ctx.column(right.event_time)}",
             ]
-            select = [*self.select(columns), self.rank([*left_keys, left_time], right)]
+            asof = self.picks_newest()
+            select = self.select(columns)
+            if not asof:
+                select.append(self.rank([*left_keys, left_time], right))
             self.add(
                 name,
                 clauses(
                     f"SELECT {', '.join(select)}",
                     f"FROM {source}",
-                    f"{step.type} JOIN {_relation(ctx, right, step)} ON {' AND '.join(on)}",
+                    f"{'ASOF ' if asof else ''}{step.type} JOIN {_relation(ctx, right, step)} "
+                    f"ON {' AND '.join(on)}",
                     where,
                 ),
+                ranked=not asof,
             )
             carried = [
                 _Column(column.alias, dialect.column(name, column.alias), column.alias)

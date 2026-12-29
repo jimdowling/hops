@@ -699,14 +699,13 @@ class TestBackendRank:
         assert statement.startswith(
             'WITH right_fg0 AS (SELECT *\nFROM (SELECT "fg0"."pk1" AS "pk1"'
         )
+        # DuckDB picks the newest row itself, so there is no rank to keep the first of.
+        assert "pit_rank_hopsworks" not in statement
         assert (
-            'RANK() OVER (PARTITION BY "fg0"."pk1", "fg0"."ts" ORDER BY "fg2"."ts" DESC) '
-            "AS pit_rank_hopsworks\n"
             'FROM (SELECT DISTINCT "fg0"."pk1", "fg0"."ts"\n'
             'FROM "fs"."fg0_1" AS "fg0") AS "fg0"\n'
-            'INNER JOIN "fs"."fg2_1" AS "fg2" ON "fg0"."pk1" = "fg2"."pk1" '
-            'AND "fg0"."ts" >= "fg2"."ts") AS NA\n'
-            'WHERE "pit_rank_hopsworks" = 1) (SELECT "right_fg0"."pk1" AS "pk1"'
+            'ASOF INNER JOIN "fs"."fg2_1" AS "fg2" ON "fg0"."pk1" = "fg2"."pk1" '
+            'AND "fg0"."ts" >= "fg2"."ts") AS NA) (SELECT "right_fg0"."pk1" AS "pk1"'
         ) in statement
         assert statement.endswith(
             "FROM right_fg0\n"

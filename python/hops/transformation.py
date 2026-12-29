@@ -1267,7 +1267,7 @@ def compute_statistics(values: pa.Array | pa.ChunkedArray) -> dict[str, Any]:
     kind = array.type
     if pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_decimal(kind):
         # Not safe: an integer above 2**53 has no exact double.
-        numbers = array.cast(pa.float64(), safe=False)
+        numbers = _in_order(array.cast(pa.float64(), safe=False))
         low_high = pc.min_max(array)
         computed = {
             "min": low_high["min"].as_py(),
@@ -1319,8 +1319,20 @@ def _integer_moments(array: pa.Array, lowest: int) -> dict[str, float | None]:
     return {
         "sum": float(total),
         "mean": total / count,
-        "std_dev": pc.stddev(distances.cast(pa.float64(), safe=False), ddof=1).as_py(),
+        "std_dev": pc.stddev(_in_order(distances.cast(pa.float64(), safe=False)), ddof=1).as_py(),
     }
+
+
+def _in_order(numbers: pa.Array) -> pa.Array:
+    """The numbers in ascending order. A sum of doubles depends on the order
+    they are added in, and two reads of the same rows give them in two orders:
+    sorted, they give the same statistics to the last digit."""
+    try:
+        import numpy
+    except ImportError:
+        return numbers.take(pc.array_sort_indices(numbers))
+    # Ten times faster than Arrow sorts.
+    return pa.array(numpy.sort(numbers.drop_null().to_numpy(zero_copy_only=False)))
 
 
 def _is_string(kind: pa.DataType) -> bool:
