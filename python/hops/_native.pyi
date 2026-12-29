@@ -104,6 +104,16 @@ class Client:
         tuples with the values of a primary key of integer and string columns. Returns per key
         the values of `columns` in that order, or None."""
 
+    def read_values_of(
+        self,
+        parts: Sequence[
+            tuple[Table, Sequence[tuple[int | str, ...]] | pyarrow.RecordBatch, Sequence[str]]
+        ],
+        timeout: float | None = None,
+    ) -> list[list[list[Any] | None]]:
+        """`read_values` of several tables in the requests of one read: for each part, `(table,
+        keys, columns)`, what `read_values` returns."""
+
     def scan(
         self,
         table: Table,

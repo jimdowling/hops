@@ -475,6 +475,58 @@ def _direct(
     return columns, names, places
 
 
+@dataclass(frozen=True)
+class _DirectPart:
+    """One table of a plan that `ServingPlan.read_values` reads: the columns to read, the
+    features they are, where the value of each stands in a vector, as a slice when the places
+    follow one another, and the place of each feature that is a key column with its position
+    in the key."""
+
+    read: PointRead
+    columns: tuple[str, ...]
+    names: tuple[str, ...]
+    places: tuple[int, ...]
+    span: slice | None
+    key_places: tuple[tuple[int, int], ...]
+
+
+def _direct_parts(features: Sequence[str], reads: Sequence[Read]) -> tuple[_DirectPart, ...] | None:
+    """For a plan of several tables that are all read by primary key: what `read_values`
+    reads of each. None for another plan."""
+    place_of = {name: place for place, name in enumerate(features)}
+    if len(reads) < 2 or len(place_of) < len(features):
+        return None
+    parts = []
+    given = 0
+    for read in reads:
+        if not isinstance(read, PointRead) or not read.columns:
+            return None
+        column_of = dict(read.outputs)
+        position_of = dict(read.key_outputs)
+        names = tuple(name for name in features if name in column_of)
+        columns = tuple(column_of[name] for name in names)
+        if len(set(columns)) < len(columns) or not names:
+            return None
+        places = tuple(place_of[name] for name in names)
+        consecutive = places == tuple(range(places[0], places[0] + len(places)))
+        key_places = tuple(
+            (place_of[name], position) for name, position in position_of.items() if name in place_of
+        )
+        given += len(names) + len(key_places)
+        parts.append(
+            _DirectPart(
+                read,
+                columns,
+                names,
+                places,
+                slice(places[0], places[0] + len(places)) if consecutive else None,
+                key_places,
+            )
+        )
+    # Every feature is a column or a key of exactly one of the tables.
+    return tuple(parts) if given == len(features) else None
+
+
 class ServingPlan:
     """The reads that give the features of a view, in the order their results
     are merged into a feature vector. Made by `compile_plan`.
@@ -494,6 +546,7 @@ class ServingPlan:
         self.reads = tuple(reads)
         self._names = frozenset(key.required_serving_key for key in serving_keys)
         self._direct = _direct(self.features, self.reads)
+        self._direct_parts = _direct_parts(self.features, self.reads)
 
     def read_values(
         self,
@@ -509,6 +562,8 @@ class ServingPlan:
         None, with nothing sent, for another plan and for entries of which one lacks its key:
         `read` is for those.
         """
+        if self._direct_parts is not None:
+            return self._read_parts(connection, entries, allow_missing, timeout)
         send = getattr(connection, "_read_values", None)
         if self._direct is None or send is None:
             return None
@@ -541,6 +596,76 @@ class ServingPlan:
             for vector, key in zip(vectors, keys):
                 for place, position in key_places:
                     vector.insert(place, key[position])
+        return vectors
+
+    def _read_parts(
+        self,
+        connection: Any,
+        entries: Sequence[Mapping[str, Any]],
+        allow_missing: bool,
+        timeout: float | None,
+    ) -> list[list[Any]] | None:
+        """`read_values` for a plan of several tables whose keys the entries give: all of
+        them in one request, each key once. None, with nothing sent, when an entry leaves a
+        key to be taken from a row of another table."""
+        send = getattr(connection, "_read_values_of", None)
+        parts = self._direct_parts
+        if send is None or parts is None:
+            return None
+        deadline = _Deadline(timeout)
+        keys = []
+        for at, entry in enumerate(entries):
+            given = _given(entry, self._names)
+            of_entry = []
+            for part in parts:
+                key = _key(part.read.keys, given, None)
+                if key is None:
+                    return None
+                of_entry.append(key)
+            keys.append((at, of_entry))
+        width = len(self.features)
+        missing: list[tuple[int, list[str]]] = []
+
+        def read(some: Sequence[tuple[int, list[Key]]]) -> list[list[Any]]:
+            asked = [
+                (part.read.table, list(dict.fromkeys(of_entry[index] for _, of_entry in some)))
+                for index, part in enumerate(parts)
+            ]
+            found = deadline.request(
+                lambda left: send(
+                    [
+                        (table, distinct, part.columns)
+                        for (table, distinct), part in zip(asked, parts)
+                    ],
+                    timeout=left,
+                )
+            )
+            rows = [dict(zip(distinct, values)) for (_, distinct), values in zip(asked, found)]
+            vectors = []
+            for at, of_entry in some:
+                vector: list[Any] = [None] * width
+                lacking: list[str] = []
+                for part, key, row_of in zip(parts, of_entry, rows):
+                    values = row_of[key]
+                    if values is None:
+                        lacking.extend(part.names)
+                    elif part.span is not None:
+                        vector[part.span] = values
+                    else:
+                        for place, value in zip(part.places, values):
+                            vector[place] = value
+                    for place, position in part.key_places:
+                        vector[place] = key[position]
+                if lacking:
+                    missing.append((at, lacking))
+                vectors.append(vector)
+            return vectors
+
+        # A request holds a row of every table for each of its entries.
+        vectors = _in_requests(keys, max(1, connection._batch_size // len(parts)), read)
+        if missing and not allow_missing:
+            at, names = min(missing)
+            raise _missing(names, at, len(entries) > 1)
         return vectors
 
     def read(

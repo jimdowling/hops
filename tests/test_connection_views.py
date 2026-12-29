@@ -66,6 +66,101 @@ def schema_reply(table, **changed):
     return table.schema.to_json() | changed
 
 
+def two_tables(connection):
+    accounts = hops.Table.declare(
+        "shop",
+        "accounts",
+        {"account_id": "bigint", "plan": "varchar(16)", "region": "bigint"},
+        ["account_id"],
+        connection=connection,
+    )
+    limits = hops.Table.declare(
+        "shop",
+        "limits",
+        {"account_id": "bigint", "daily": "int", "monthly": "int"},
+        ["account_id"],
+        connection=connection,
+    )
+    return accounts, limits
+
+
+class TestSeveralTablesByKey:
+    """A view whose tables are all read by primary key, with the keys in the entry."""
+
+    def view(self, server, features=("plan", "account_id"), joined=("daily", "monthly")):
+        connection = server.connection()
+        accounts, limits = two_tables(connection)
+        query = accounts.select(list(features)).join(
+            limits.select(list(joined)), on=["account_id"], prefix="l_"
+        )
+        return connection.create_feature_view("limits", query, 1)
+
+    def test_one_request_reads_both_tables_and_each_key_once(self, server):
+        fv = self.view(server)
+        server.found(
+            {"plan": "gold"},
+            {"plan": "free"},
+            {"daily": 10, "monthly": 300},
+            {"daily": 1, "monthly": 30},
+        )
+
+        vectors = fv.get_feature_vectors([{"account_id": 7}, {"account_id": 8}, {"account_id": 7}])
+
+        assert vectors == [["gold", 7, 10, 300], ["free", 8, 1, 30], ["gold", 7, 10, 300]]
+        [request] = server.requests
+        assert [o["relative-url"] for o in request.operations] == [
+            "shop/accounts/pk-read",
+            "shop/accounts/pk-read",
+            "shop/limits/pk-read",
+            "shop/limits/pk-read",
+        ]
+
+    def test_a_row_that_is_missing(self, server):
+        fv = self.view(server)
+        server.found({"plan": "gold"}, None)
+        with pytest.raises(errors.MissingFeaturesError, match=r"\['l_daily', 'l_monthly'\]"):
+            fv.get_feature_vector({"account_id": 7})
+
+        server.found({"plan": "gold"}, None)
+        assert fv.get_feature_vector({"account_id": 7}, allow_missing=True) == [
+            "gold",
+            7,
+            None,
+            None,
+        ]
+        server.found(None, {"daily": 10, "monthly": 300}, None, None)
+        with pytest.raises(errors.MissingFeaturesError, match="of the entry at 0"):
+            fv.get_feature_vectors([{"account_id": 7}, {"account_id": 8}])
+
+    def test_it_gives_what_the_read_with_a_dict_per_row_gives(self, server, monkeypatch):
+        fv = self.view(server)
+        entries = [{"account_id": n} for n in (3, 4, 3)]
+        replies = ({"plan": "a"}, {"plan": "b"}, {"daily": 1, "monthly": 2}, None)
+
+        server.found(*replies)
+        by_values = fv.get_feature_vectors(entries, allow_missing=True)
+        monkeypatch.setattr(serving.ServingPlan, "read_values", lambda *args, **kwargs: None)
+        server.found(*replies)
+        by_rows = fv.get_feature_vectors(entries, allow_missing=True)
+
+        assert by_values == by_rows == [["a", 3, 1, 2], ["b", 4, None, None], ["a", 3, 1, 2]]
+        assert server.requests[0].operations == server.requests[1].operations
+
+    def test_a_key_taken_from_the_other_table_is_read_in_two_rounds(self, server, requests_in_turn):
+        connection = server.connection()
+        accounts, _ = two_tables(connection)
+        regions = hops.Table.declare(
+            "shop", "regions", {"region": "bigint", "tax": "int"}, ["region"], connection=connection
+        )
+        query = accounts.select(["plan"]).join(regions.select(["tax"]), on=["region"], prefix="r_")
+        fv = connection.create_feature_view("taxed", query, 1)
+        server.found({"plan": "gold", "region": 4})
+        server.found({"tax": 25})
+
+        assert fv.get_feature_vector({"account_id": 7}) == ["gold", 25]
+        assert len(server.requests) == 2
+
+
 class TestCreate:
     def test_a_view_reads_through_the_connection_that_made_it(self, server, requests_in_turn):
         connection = server.connection()

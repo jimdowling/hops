@@ -26,9 +26,9 @@ use pyo3::types::{
 use serde_json::Value;
 
 use crate::client::{Client, Options};
-use crate::convert::{self, Cell, Cells, Column, Kind, Row};
+use crate::convert::{self, Cell, Cells, Column, Kind};
 use crate::ops::{self, Found, Read, Write};
-use crate::reply::{self, Field};
+use crate::reply::Field;
 
 /// What the server takes in one request by default (`MaxHttpReqSize`).
 const REQUEST_BYTES: usize = 1024 * 1024;
@@ -49,7 +49,6 @@ enum Keys<'py> {
 
 /// The rows of one reply, in the form the caller asked for.
 enum Output {
-    Rows(Vec<Option<Cells>>),
     Found(Vec<Found>),
     Batch(RecordBatch),
 }
@@ -410,6 +409,46 @@ impl PyClient {
         py_values(py, found.remove(0), &columns)
     }
 
+    /// `read_values` of several tables in the requests of one read. Each part is `(table,
+    /// keys, columns)`. Returns for each part what `read_values` returns.
+    #[pyo3(signature = (parts, timeout=None))]
+    #[allow(clippy::type_complexity)]
+    fn read_values_of<'py>(
+        &self,
+        py: Python<'py>,
+        parts: Vec<(Bound<'py, PyTable>, Keys<'py>, Vec<String>)>,
+        timeout: Option<f64>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let parts = parts
+            .into_iter()
+            .map(|(table, keys, columns)| {
+                let table = Arc::clone(&table.get().table);
+                let keys = match keys {
+                    Keys::Batch(batch) => batch.0,
+                    Keys::Tuples(keys) => key_batch(&table, &keys)?,
+                };
+                Ok((table, keys, columns))
+            })
+            .collect::<PyResult<Vec<(Arc<ops::Table>, RecordBatch, Vec<String>)>>>()?;
+        let timeout = seconds(timeout)?;
+        let found = run(py, || {
+            let reads: Vec<Read> = parts
+                .iter()
+                .map(|(table, keys, columns)| Read {
+                    table,
+                    keys,
+                    columns: Some(columns),
+                })
+                .collect();
+            self.client.batch_read_rows(&reads, timeout)
+        })?;
+        let list = PyList::empty(py);
+        for (found, (_, _, columns)) in found.into_iter().zip(&parts) {
+            list.append(py_values(py, found, columns)?)?;
+        }
+        Ok(list)
+    }
+
     /// Scans a table. `body` is the JSON of the scan request. `columns` names the columns the
     /// request reads, in the order wanted for a RecordBatch, or is None for all. Returns the
     /// rows as a list of dicts, or with `arrow` as a RecordBatch.
@@ -518,11 +557,6 @@ fn found_batch(
 fn py_output<'py>(py: Python<'py>, output: Output) -> PyResult<Bound<'py, PyAny>> {
     match output {
         Output::Batch(batch) => batch.to_pyarrow(py),
-        Output::Rows(rows) => {
-            let list = PyList::empty(py);
-            add_rows(&list, rows)?;
-            Ok(list.into_any())
-        }
         Output::Found(replies) => {
             let list = PyList::empty(py);
             for found in replies {

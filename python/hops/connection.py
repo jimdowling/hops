@@ -380,12 +380,32 @@ class Connection:
         """`_batch_read` of one table. A key is a tuple with the values of the primary key, each
         of its column's Python type. Returns per key the list of the values of `columns`, or
         None when there is no such row."""
+        return self._rest.read_values(
+            table._handle(self._native), self._native_keys(table, keys), columns, timeout
+        )
+
+    def _native_keys(self, table: Table, keys: Sequence[tuple[Any, ...]]) -> Any:
+        """The keys as the native client takes them: the tuples for a primary key of integers
+        and strings, a RecordBatch for another."""
         names = table.primary_key
         kinds = {table.schema.column(name).type.kind for name in names}
-        given: Any = keys
-        if not kinds <= {"integer", "string", "text"}:
-            given = _arrow([dict(zip(names, key)) for key in keys], table.schema)[0][0]
-        return self._rest.read_values(table._handle(self._native), given, columns, timeout)
+        if kinds <= {"integer", "string", "text"}:
+            return keys
+        return _arrow([dict(zip(names, key)) for key in keys], table.schema)[0][0]
+
+    def _read_values_of(
+        self,
+        parts: Sequence[tuple[Table, Sequence[tuple[Any, ...]], Sequence[str]]],
+        *,
+        timeout: float | None = None,
+    ) -> list[list[list[Any] | None]]:
+        """`_read_values` of several tables, `(table, keys, columns)` each, in the requests of
+        one read. Returns for each what `_read_values` returns."""
+        given = [
+            (table._handle(self._native), self._native_keys(table, keys), columns)
+            for table, keys, columns in parts
+        ]
+        return self._rest.read_values_of(given, timeout)
 
     def _scan_rows(
         self,
