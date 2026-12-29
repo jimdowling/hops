@@ -144,6 +144,30 @@ class TestOneHotEncoder:
             )
 
 
+class TestManyValues:
+    """A feature with more distinct values than the statistics list."""
+
+    MANY = pa.table({"shop": [str(n) for n in range(MAX_DISTINCT_VALUES + 1)] + ["7", "7", None]})
+
+    def test_label_encoder_says_what_it_lacks(self):
+        functions = Transformations(
+            {"shop": "string"}, transformation_functions=[builtin.label_encoder("shop")]
+        )
+
+        with pytest.raises(TransformationError, match="label_encoder needs the distinct values"):
+            functions.fit(self.MANY)
+
+    def test_functions_that_go_by_frequency_have_the_most_frequent(self):
+        functions = Transformations(
+            {"shop": "string"}, transformation_functions=[builtin.impute_mode("shop")]
+        )
+        functions.fit(self.MANY)
+
+        [filled] = functions.apply_table(self.MANY).columns
+
+        assert filled.to_pylist()[-1] == "7"
+
+
 class TestContext:
     def test_the_context_of_a_call_replaces_that_of_the_function(self):
         @udf(int, mode="python")

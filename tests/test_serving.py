@@ -350,6 +350,31 @@ class TestPointReads:
                 plan_of(table.select(["v"])).read(db, [{"id": value}])
         assert len(monkey) == 1
 
+    def test_a_string_key_is_read_by_key_whatever_it_holds(self):
+        users = declare("users", {"uid": "varchar(3000)", "v": "int"}, ["uid"])
+        visits = declare(
+            "visits",
+            {"uid": "varchar(3000)", "ts": "datetime(6)", "pages": "int"},
+            ["uid", "ts"],
+            event_time="ts",
+        )
+        db = FakeConnection(users, visits)
+        asked = []
+        db._batch_read = lambda operations, timeout=None: asked.extend(operations) or [{"v": 1}]
+        uids = ["ACME\\bob", "tab\there", "x" * 2000]
+        for uid in uids:
+            assert plan_of(users.select(["v"])).read(db, [{"uid": uid}]) == [{"v": 1}]
+        assert [key["uid"] for _, key, _ in asked] == uids
+        # In a statement such a key would have to be printed, which is refused, and without
+        # the key in the message.
+        counted = plan_of(visits.select([]).aggregate({"*": ["count"]}))
+        for uid in uids:
+            with pytest.raises(
+                errors.EntryError, match="cannot be written in the statement"
+            ) as refused:
+                counted.read(db, [{"uid": uid}])
+            assert uid[:4] not in str(refused.value)
+
     def test_a_key_of_a_joined_table_is_its_feature_under_the_prefix(self, db):
         query = accounts.select(["plan"]).join(
             limits.select(["account_id", "daily_limit"]), on=["account_id"], prefix="l_"

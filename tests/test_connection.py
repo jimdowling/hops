@@ -310,8 +310,20 @@ def test_a_schema_read_from_a_server_is_of_one_table_at_one_version():
     assert stored.check_declared(TableSchema.from_json(SCHEMA_REPLY)) == []
     altered = TableSchema.from_json(SCHEMA_REPLY | {"schemaVersion": 2})
     replaced = TableSchema.from_json(SCHEMA_REPLY | {"tableId": 13})
-    assert altered.check_declared(stored) == ["it is table 12 at version 2, not at version 1"]
-    assert replaced.check_declared(stored) == ["it is table 13 at version 1, not table 12"]
+    assert not stored.is_before(stored)
+    assert stored.is_before(altered) and stored.is_before(replaced)
+    # The table with its columns as they were is no other table to what reads them.
+    assert altered.check_declared(stored) == replaced.check_declared(stored) == []
+    columns = [dict(column) for column in SCHEMA_REPLY["columns"]]
+    last = columns.pop()
+    fewer = TableSchema.from_json(SCHEMA_REPLY | {"schemaVersion": 2, "columns": columns})
+    assert fewer.check_declared(stored) == []
+    wider = dict(last, type=dict(last["type"], kind="string", length=99))
+    retyped = TableSchema.from_json(
+        SCHEMA_REPLY | {"schemaVersion": 2, "columns": [*columns, wider]}
+    )
+    [difference] = retyped.check_declared(stored)
+    assert difference.startswith(f"column {last['name']!r} is ") and "saved as" in difference
     declared = TableSchema.declare(
         "shop", "orders", {"id": "bigint", "total": "decimal(10,2)"}, ["id"]
     )

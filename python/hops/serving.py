@@ -219,18 +219,21 @@ class StatementRead:
     ) -> list[tuple[Key | None, Template, str]]:
         """The statements that read the entities `keys`, each with its
         template and with the entity it is of, None for one over a batch."""
-        if self.grouped is not None and len(keys) > 1:
-            values = [key[0] for key in keys]
+        try:
+            if self.grouped is not None and len(keys) > 1:
+                values = [key[0] for key in keys]
+                return [
+                    (None, template, statement)
+                    for template in self.grouped
+                    for statement in ronsql.bind_batch(template, values, now)
+                ]
             return [
-                (None, template, statement)
-                for template in self.grouped
-                for statement in ronsql.bind_batch(template, values, now)
+                (key, template, ronsql.bind(template, key, now))
+                for key in keys
+                for template in self.single
             ]
-        return [
-            (key, template, ronsql.bind(template, key, now))
-            for key in keys
-            for template in self.single
-        ]
+        except errors.LiteralError:
+            raise errors.EntryError(_NO_LITERAL) from None
 
 
 @dataclass(frozen=True)
@@ -353,6 +356,14 @@ def _read_rows(
     return deadline.request(lambda left: connection._batch_read(operations, timeout=left))
 
 
+# Without the value: it identifies an entity and an error message is logged.
+_NO_LITERAL = (
+    "the value of a serving key cannot be written in the statement that reads a collected or "
+    "aggregated feature: a string with a control character or a backslash, one of more than "
+    "1,024 characters, or an integer beyond 9223372036854775807"
+)
+
+
 def _key_value(value: Any, column_type: ColumnType) -> Any:
     """`value` in the one form that the values of a key column are compared
     in: 7 and "7" name one entity of a bigint key, and a time with a zone the
@@ -364,7 +375,9 @@ def _key_value(value: Any, column_type: ColumnType) -> Any:
         if not isinstance(value, (bytes, bytearray)):
             raise errors.LiteralError(f"not a value of a binary column: {type(value).__name__}")
         return bytes(value)
-    value = coerce_value(value, feature_type)
+    # A key is sent as a value of its column. Where it is printed in a statement, the
+    # rules for literals are applied there.
+    value = coerce_value(value, feature_type, literal=False)
     if column_type.kind == "integer":
         # The feature type of a bigint unsigned is a decimal.
         value = int(value)
@@ -392,6 +405,9 @@ def _key(
         try:
             key.append(_key_value(value, source.type))
         except errors.LiteralError:
+            if source.entry not in values:
+                # What the root row holds is no value of the joined key: no row has it.
+                return None
             # Without the value: it identifies an entity and an error message is logged.
             raise errors.EntryError(
                 f"the value of {origin} is a {type(value).__name__} that is not a value of a "
@@ -1020,7 +1036,11 @@ def scan_rows(
     if collects:
         read = _history_read(node, sources, (), node.outputs)
         template = ronsql.collect_statement(node, limit=limit)
-        rows = _run(connection, template, ronsql.bind(template, entity), deadline)
+        try:
+            statement = ronsql.bind(template, entity)
+        except errors.LiteralError:
+            raise errors.EntryError(_NO_LITERAL) from None
+        rows = _run(connection, template, statement, deadline)
         return list(template.types), read.ordered(rows)
 
     index = table.schema.ordered_index_on(table.primary_key)

@@ -266,6 +266,16 @@ def event_time(value: Any) -> datetime | None:
     return instant
 
 
+def _apart(before: str, ends: datetime | None, after: str, starts: datetime | None) -> None:
+    """Raises for a part that starts before the part before it ends: the rows
+    between the two times would be in both."""
+    if ends is not None and starts is not None and starts < ends:
+        raise ValueError(
+            f"`{after}_start` is before `{before}_end`: the rows between them would be in "
+            f"the {before} part and in the {after} part"
+        )
+
+
 def two_splits(
     test_size: float | None,
     train_start: Any,
@@ -278,6 +288,7 @@ def two_splits(
     TrainingDataset._set_time_splits."""
     first, end, start, last = map(event_time, (train_start, train_end, test_start, test_end))
     if end or start:
+        _apart(TRAIN, end, TEST, start)
         return {
             "splits": (
                 TrainingDatasetSplit(TRAIN, None, first, end or start),
@@ -315,6 +326,8 @@ def three_splits(
         event_time, (train_start, train_end, validation_start, validation_end, test_start, test_end)
     )
     if (end or middle) and (middle_end or start):
+        _apart(TRAIN, end, VALIDATION, middle)
+        _apart(VALIDATION, middle_end, TEST, start)
         return {
             "splits": (
                 TrainingDatasetSplit(TRAIN, None, first, end or middle),

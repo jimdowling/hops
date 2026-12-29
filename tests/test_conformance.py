@@ -58,7 +58,9 @@ def test_a_member_is_that_of_hopsworks(cls, name, spec):
         return
     assert callable(found), name
     assert inspect.iscoroutinefunction(found) == spec.get("async", False)
-    parameters = [*inspect.signature(found).parameters.values()][1:]
+    parameters = [*inspect.signature(found).parameters.values()]
+    if not isinstance(found, staticmethod):
+        parameters = parameters[1:]
     positional = [p for p in parameters if p.kind is p.POSITIONAL_OR_KEYWORD]
     wanted = spec["parameters"]
 

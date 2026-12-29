@@ -517,10 +517,12 @@ fv = shared.get_feature_view("customer_spend", version=1)
 |---|---|
 | `create_feature_view(name, query, version=None, ...)` | Makes a view and keeps it. A version that exists is refused. |
 | `get_feature_view(name, version=None)` | The view, or `None` when there is none. Without a version it is version 1, with a `VersionWarning`. The tables of the view are compared with those on the server, as in [Saving and loading a view](#saving-and-loading-a-view). |
-| `get_or_create_feature_view(name, query, version, ...)` | The view of that name and version, or else a new one. |
+| `get_or_create_feature_view(name, query, version, ...)` | The view of that name and version, or else a new one. Programs that call it at the same time all get the one view. |
 | `get_feature_views(name)` | Every version. |
 
 `fv.update()` writes a changed `fv.description` and nothing else, and `fv.delete()` deletes the view with its training dataset versions and their files. When another program has deleted the view, or made another one of its name and version, these methods and those of its training datasets raise `hops.errors.FeatureViewError`. Changes to a view are made under a file lock beside its directory; on a file system without locks, two programs must not replace a view and change it at the same time.
+`hops.FeatureView.clean(conn, name, version)` deletes a view in the same way without reading it, which also removes one that `get_feature_view` refuses to load. The connection stands where Hopsworks takes the id of a feature store.
+A view is published with a hard link, so that a version is one program's. On a file system without links, two programs that create the same version at the same time can both succeed, and the registry keeps the view of one of them.
 The registry also keeps the training dataset versions of its views and [transformation functions](#keeping-functions).
 
 **Reading a view from a registry executes the code of its transformation functions.** Only those who may run code in the programs that read from the directory should be able to write to it.
@@ -562,6 +564,7 @@ Both have an async form, `get_feature_vector_async` and `get_feature_vectors_asy
 - **A nested join** is served only over columns of the same type, length, precision and collation: RonSQL does not convert a value it joins on.
 - **A TEXT, BLOB or BIT column** cannot be collected, aggregated or read under a nested join online, and such a view is refused when it is compiled: RonSQL neither returns nor aggregates them.
 - **An entry** that lacks a key, names something that is no serving key, or gives a value that is not of the key's type raises `hops.errors.EntryError`, a `ValueError`.
+- **A string key** of a table read by primary key takes any text. A key that is printed in a RonSQL statement, for a collected or aggregated table or under a nested join, follows the rules for literals: a string with a control character or a backslash or of more than 1,024 characters, and an integer above 9223372036854775807, raise `EntryError`.
 - **`timeout`**, in seconds, bounds the requests of the read as a whole: each gets the time that is left, and `hops.UnavailableError` is raised when the read runs out of it. Transformation functions and the conversion to the return type run after the last answer and are not bounded. Without it each request has the connection's timeout.
 - **The filter** of a query applies to the rows an aggregate or a collect folds. A table that is read by primary key gives the row of its key whether or not the filter holds for it.
 
@@ -1064,7 +1067,7 @@ fv.get_feature_vector({"customer_id": 7}, request_parameters={"amount": Decimal(
 
 **Loading a view executes the code stored in the file**: the import statements of its transformation functions, with what the imported modules do when they load, and the definitions of the functions. A view file is to be trusted like code, and one from a source that is not trusted must not be loaded.
 
-`conn.load_feature_view(path)` compares each table of the file with the table on the server, in one schema request per table. A different primary key, a column that is gone or one of another type raises `hops.errors.FeatureViewError`. So does a table that was altered or created again since the view was saved, when the saved schema came from the server: it carries the table's id and schema version. A table whose definition the server does not give is not compared, with a warning.
+`conn.load_feature_view(path)` compares each table of the file with the table on the server, in one schema request per table. A different primary key, a column that is gone or one of another type raises `hops.errors.FeatureViewError`. A saved schema that came from the server carries the table's id and schema version. A table that was altered or created again since is read as it is now: a column added since changes nothing, a saved column whose type changed raises, and a column that is gone raises when the view reads it. A table whose definition the server does not give is not compared, with a warning.
 
 A program that reads only offline needs no connection:
 

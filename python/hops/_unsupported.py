@@ -85,7 +85,6 @@ VIEW_METHODS = {
     ),
     "find_neighbors": "RonDB tables have no vector index",
     "get_root_fg": "a view reads tables, not feature groups: see `query.tables`",
-    "clean": _BACKEND,
     "from_response_json": _BACKEND,
     "update_from_response_json": _BACKEND,
 }

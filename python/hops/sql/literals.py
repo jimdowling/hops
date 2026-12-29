@@ -74,7 +74,7 @@ def decimal_precision_scale(feature_type: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2) or 0)
 
 
-def coerce_value(value: Any, feature_type: str) -> Any:
+def coerce_value(value: Any, feature_type: str, literal: bool = True) -> Any:
     """`value` as the Python value of a column of `feature_type`.
 
     Gives an int for the integer types, a `Decimal` for decimal, a float for
@@ -87,6 +87,9 @@ def coerce_value(value: Any, feature_type: str) -> Any:
     takes, or does not fit it: out of range, too many digits, not a number, a
     string with a control character or a backslash or longer than
     `MAX_STRING_LENGTH`. Binary and nested types take no literal.
+
+    Without `literal` the value is not going to be printed in a statement, and
+    a string may hold any character and be of any length.
     """
     if value is None:
         raise LiteralError("NULL is not a literal: compare with `== None` for IS NULL")
@@ -99,7 +102,7 @@ def coerce_value(value: Any, feature_type: str) -> Any:
     if base in ("float", "double"):
         return _float(value, feature_type, base)
     if base == "string":
-        return _string(value)
+        return _string(value, literal)
     if base == "boolean":
         return _boolean(value)
     if base == "date":
@@ -307,7 +310,7 @@ def _float(value: Any, feature_type: str, base: str) -> float:
     return number
 
 
-def _string(value: Any) -> str:
+def _string(value: Any, literal: bool = True) -> str:
     if isinstance(value, str):
         text = value
     elif isinstance(value, Decimal) and value.is_finite():
@@ -316,6 +319,8 @@ def _string(value: Any) -> str:
         text = str(value)
     else:
         raise _refuse(value, "string")
+    if not literal:
+        return text
     if len(text) > MAX_STRING_LENGTH:
         raise LiteralError(f"a string of {len(text)} characters is longer than {MAX_STRING_LENGTH}")
     for char in text:

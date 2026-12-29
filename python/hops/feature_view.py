@@ -38,6 +38,13 @@ FORMAT_VERSION = 3
 READABLE_VERSIONS = (1, 2, 3)
 
 
+def check_format(document: Mapping[str, Any]) -> None:
+    if document.get("formatVersion") not in READABLE_VERSIONS:
+        raise errors.FeatureViewError(
+            f"cannot read a feature view of format version {document.get('formatVersion')!r}"
+        )
+
+
 def _own_copy(query: Query) -> Query:
     """A copy of `query` that calls on the given query, and on the queries
     joined in it, do not change. Tables, features and filters are shared:
@@ -581,6 +588,43 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         with self._locked() as registry:
             registry.delete_view(self._name, self._version)
 
+    @staticmethod
+    def clean(
+        feature_store_id: Connection,
+        feature_view_name: str,
+        feature_view_version: int,
+        force: bool = False,
+    ) -> None:
+        """Deletes a view from the registry of a connection, with its training
+        dataset versions and their files, without reading the view: also one
+        that `get_feature_view` cannot load. Nothing is done when the registry
+        has no such view.
+
+        `feature_store_id` is the connection: it stands where Hopsworks takes
+        the id of a feature store, which hops has none of."""
+        from hops import training_dataset
+
+        needs_registry = getattr(feature_store_id, "_needs_registry", None)
+        if needs_registry is None:
+            raise TypeError(
+                "FeatureView.clean takes the connection whose registry has the view as "
+                f"feature_store_id, not a {type(feature_store_id).__name__}: hops has no "
+                "feature store ids"
+            )
+        registry = needs_registry("clean")
+        name, version = feature_view_name, feature_view_version
+        if not os.path.isdir(registry.view_directory(name, version)):
+            return
+        with registry.locked(name, version):
+            for number, document in registry.read_training_datasets(name, version).items():
+                if document.get("files"):
+                    training_dataset.delete_files(
+                        TrainingDataset(
+                            name, number, location=document["location"], files=document["files"]
+                        )
+                    )
+            registry.delete_view(name, version)
+
     @contextlib.contextmanager
     def _locked(self) -> Iterator[Registry]:
         """The registry, in which this view is and stays while the lock is
@@ -664,10 +708,7 @@ class FeatureView(FeatureViewOnline, FeatureViewOffline):
         The formats 1 and 2 have no training dataset versions, and the
         snapshots that format 2 has of the last read are not kept.
         """
-        if value.get("formatVersion") not in READABLE_VERSIONS:
-            raise errors.FeatureViewError(
-                f"cannot read a feature view of format version {value.get('formatVersion')!r}"
-            )
+        check_format(value)
         view = cls(
             value["name"],
             Query.from_dict(value["query"], connection=connection),

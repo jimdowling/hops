@@ -12,7 +12,7 @@ import os
 import uuid
 import warnings
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -26,7 +26,7 @@ from hops.errors import (
     RonDBError,
     warn_version,
 )
-from hops.registry import Registry
+from hops.registry import Registry, Taken
 from hops.schema import ColumnType, TableSchema
 from hops.table import Table
 
@@ -474,7 +474,7 @@ class Connection:
             taken = self.registry.claim_view(name, version)
             try:
                 view = view if taken == view.version else made(taken)
-                self.registry.write_view(name, taken, {**view._document(), "id": identity})
+                self.registry.publish_view(name, taken, {**view._document(), "id": identity})
             except BaseException:
                 self.registry.release_view(name, taken)
                 raise
@@ -509,24 +509,34 @@ class Connection:
         """The view of that name and version in the registry, or else a new one. The other
         arguments are for a new one and are not compared with one that exists."""
         self._needs_registry("get_or_create_feature_view")
-        return self.get_feature_view(name, version) or self.create_feature_view(
-            name,
-            query,
-            version,
-            description,
-            labels,
-            inference_helper_columns,
-            training_helper_columns,
-            transformation_functions,
-            logging_enabled,
-            max_feature_age,
-            extra_log_columns,
-            tags,
-            logging_materialization_interval,
-            logging_transport,
-            on_demand_functions=on_demand_functions,
-            online=online,
-        )
+        view = self.get_feature_view(name, version)
+        if view is not None:
+            return view
+        try:
+            return self.create_feature_view(
+                name,
+                query,
+                version,
+                description,
+                labels,
+                inference_helper_columns,
+                training_helper_columns,
+                transformation_functions,
+                logging_enabled,
+                max_feature_age,
+                extra_log_columns,
+                tags,
+                logging_materialization_interval,
+                logging_transport,
+                on_demand_functions=on_demand_functions,
+                online=online,
+            )
+        except Taken:
+            # Another program made it since: programs that start together all get one view.
+            view = self.get_feature_view(name, version)
+            if view is None:
+                raise
+            return view
 
     def get_feature_view(self, name: str, version: int | None = None) -> FeatureView | None:
         """A feature view from the registry of the connection, None when there is none of that
@@ -650,9 +660,11 @@ class Connection:
 
         The tables of the view are as the file describes them. Each is compared with the
         table on the server, in one schema request per table: a different primary key, a
-        column that is gone, one of another kind, or a table that was altered or replaced
-        since the view was saved (another table id or schema version) raises
-        `hops.errors.FeatureViewError`. On a server without logins a table that does not
+        column that is gone or one of another kind raises `hops.errors.FeatureViewError`.
+        A file whose schema came from the server has the table's id and schema version. A
+        table that was altered or created again since is read as it is now: a column added
+        since changes nothing, a saved column of another type raises, and one that is gone
+        raises when the view reads it. On a server without logins a table that does not
         exist raises `hops.NotFoundError`.
         A table whose definition the server does not give, because it has no schema call or
         the user lacks SELECT on a column, is not compared, with a warning.
@@ -662,34 +674,76 @@ class Connection:
         return self._loaded_view(document, os.fspath(path))
 
     def _loaded_view(self, document: Mapping[str, Any], place: str) -> FeatureView:
-        from hops.feature_view import FeatureView
+        from hops.feature_view import FeatureView, check_format
 
-        view = FeatureView.from_dict(document, connection=self)
-        for table in view.query.tables:
-            name = f"{table.database}.{table.name}"
-            try:
-                text = self._rest.schema(table.database, table.name)
-                reason = "the server has no schema call"
-            except AuthError:
-                text = None
-                reason = "it does not exist or the user may not read all its columns"
-            if text is None:
-                warnings.warn(
-                    f"table {name} is not compared with the one on the server: {reason}",
-                    stacklevel=3,
-                )
-                continue
-            definition = json.loads(text)
-            if definition.get("primaryKey"):
-                differences = TableSchema.from_json(definition).check_declared(table.schema)
-            else:
-                differences = ["it has no primary key"]
-            if differences:
-                raise FeatureViewError(
-                    f"table {name} is not as the feature view in {place} was saved "
-                    f"with: {'; '.join(differences)}"
-                )
-        return view
+        check_format(document)
+        document = copy.deepcopy(dict(document))
+        current: dict[tuple[str, str], dict[str, Any] | None] = {}
+        gone: list[str] = []
+        for table in _query_tables(document["query"]):
+            saved = TableSchema.from_json(table["schema"])
+            key = (saved.database, saved.table)
+            if key not in current:
+                current[key] = self._current_schema(saved, place, gone)
+            if current[key] is not None:
+                table["schema"] = current[key]
+        try:
+            return FeatureView.from_dict(document, connection=self)
+        except (ValueError, LookupError) as error:
+            if not gone:
+                raise
+            raise FeatureViewError(
+                f"the feature view in {place} was saved with columns that are gone "
+                f"({', '.join(gone)}) and it reads one of them: {error}"
+            ) from error
+
+    def _current_schema(
+        self, saved: TableSchema, place: str, gone: list[str]
+    ) -> dict[str, Any] | None:
+        """The definition to read a table of a saved view with in place of the
+        saved one: the server's, when the table was altered or created again
+        since and still has the saved columns as they were. The names of those
+        it lost are added to `gone`. None to keep the saved definition. Raises
+        `FeatureViewError` for a table that differs in what was saved."""
+        name = f"{saved.database}.{saved.table}"
+        try:
+            text = self._rest.schema(saved.database, saved.table)
+            reason = "the server has no schema call"
+        except AuthError:
+            text = None
+            reason = "it does not exist or the user may not read all its columns"
+        if text is None:
+            warnings.warn(
+                f"table {name} is not compared with the one on the server: {reason}",
+                stacklevel=4,
+            )
+            return None
+        definition = json.loads(text)
+        if not definition.get("primaryKey"):
+            differences = ["it has no primary key"]
+        else:
+            server = TableSchema.from_json(definition)
+            differences = server.check_declared(saved)
+        if differences:
+            raise FeatureViewError(
+                f"table {name} is not as the feature view in {place} was saved "
+                f"with: {'; '.join(differences)}"
+            )
+        if not saved.is_before(server):
+            return None
+        gone.extend(
+            f"{name}.{column.name}"
+            for column in saved.columns
+            if not server.has_column(column.name)
+        )
+        return server.to_json()
+
+
+def _query_tables(query: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """The table of each query in the document of a query, to change in place."""
+    yield query["table"]
+    for join in query.get("joins") or ():
+        yield from _query_tables(join["query"])
 
 
 def _builtin_functions() -> dict[str, TransformationFunction]:

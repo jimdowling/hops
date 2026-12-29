@@ -63,6 +63,7 @@ __all__ = [
 # The function whose number of outputs is the number of distinct values its
 # feature has in the training data. Hopsworks tells it by its name too.
 ONE_HOT_ENCODER = "one_hot_encoder"
+LABEL_ENCODER = "label_encoder"
 
 _logger = logging.getLogger(__name__)
 
@@ -753,7 +754,9 @@ class Transformations:
 
     def _set_statistics(self, statistics: dict[str, dict[str, Any]]) -> None:
         self._statistics = statistics
-        if any(function.udf.name == ONE_HOT_ENCODER for function in self.transformation_functions):
+        # Bound again: one needs its outputs from the statistics, the other the check of them.
+        encoders = (ONE_HOT_ENCODER, LABEL_ENCODER)
+        if any(function.udf.name in encoders for function in self.transformation_functions):
             self._build()
 
     def bound(self, statistics: Mapping[str, Mapping[str, Any]] | None) -> Transformations:
@@ -1063,9 +1066,22 @@ def _bind(
     function = copy.copy(function)
     if function.name == ONE_HOT_ENCODER and kind == MODEL_DEPENDENT:
         return _bind_one_hot(function, statistics or {})
+    if function.name == LABEL_ENCODER and kind == MODEL_DEPENDENT:
+        _need_distinct_values(function, statistics or {})
     return TransformationFunction(
         function, kind, function.output_names or default_output_names(function, kind)
     )
+
+
+def _need_distinct_values(function: Udf, statistics: Mapping[str, Mapping[str, Any]]) -> None:
+    """Raises when the statistics of the function's feature are there and do
+    not list its distinct values, which the function gives a number each."""
+    [feature] = function.features
+    if feature in statistics and statistics[feature].get("unique_values") is None:
+        raise TransformationError(
+            f"{function.name} needs the distinct values of {feature!r}, which its statistics do "
+            f"not list: they are kept for at most {MAX_DISTINCT_VALUES} values"
+        )
 
 
 def _bind_one_hot(
@@ -1079,12 +1095,8 @@ def _bind_one_hot(
     unfitted = copy.copy(function)
     if feature not in statistics:
         return TransformationFunction(function, MODEL_DEPENDENT, ())
-    categories = statistics[feature].get("unique_values")
-    if categories is None:
-        raise TransformationError(
-            f"{function.name} needs the distinct values of {feature!r}, which its statistics do "
-            f"not list: they are kept for at most {MAX_DISTINCT_VALUES} values"
-        )
+    _need_distinct_values(function, statistics)
+    categories = statistics[feature]["unique_values"]
     function._return_types = function.return_types[:1] * len(categories)
     names = function.output_names
     if names is None:
@@ -1188,7 +1200,9 @@ def compute_statistics(values: pa.Array | pa.ChunkedArray) -> dict[str, Any]:
     there are at most `MAX_DISTINCT_VALUES` of them, `unique_values`, the
     distinct values in ascending order, and `histogram`, a list of dicts with
     each `value`, its `count` and its share of all rows, `ratio`, the most
-    frequent first and those of one count in ascending order.
+    frequent first and those of one count in ascending order. With more
+    distinct values there is no `unique_values`, and `histogram` has the
+    `MAX_DISTINCT_VALUES` most frequent ones.
 
     A statistic without a value, as the mean of no values, is left out.
     """
@@ -1226,16 +1240,18 @@ def compute_statistics(values: pa.Array | pa.ChunkedArray) -> dict[str, Any]:
     if pa.types.is_integer(kind) or pa.types.is_boolean(kind) or _is_string(kind):
         distinct = pc.unique(array.drop_null())
         statistics["exact_num_distinct_values"] = len(distinct)
+        counted = sorted(
+            (item["values"], item["counts"])
+            for item in pc.value_counts(array.drop_null()).to_pylist()
+        )
         if len(distinct) <= MAX_DISTINCT_VALUES:
-            counted = sorted(
-                (item["values"], item["counts"])
-                for item in pc.value_counts(array.drop_null()).to_pylist()
-            )
             statistics["unique_values"] = [value for value, _ in counted]
-            statistics["histogram"] = [
-                {"value": value, "count": times, "ratio": times / rows}
-                for value, times in sorted(counted, key=lambda item: -item[1])
-            ]
+        # The most frequent values are what a function that bins or fills by frequency
+        # reads, also of a feature with more values than are listed.
+        statistics["histogram"] = [
+            {"value": value, "count": times, "ratio": times / rows}
+            for value, times in sorted(counted, key=lambda item: -item[1])[:MAX_DISTINCT_VALUES]
+        ]
     return statistics
 
 

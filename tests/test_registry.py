@@ -3,15 +3,19 @@
 """Feature views, training dataset versions and transformation functions kept
 in the registry of a connection, and read by another one."""
 
+import errno
 import os
 import threading
+from dataclasses import replace
 
 import pytest
 
+import hops
 from hops import errors
 from hops.builtin_transformations import standard_scaler
 from hops.errors import FeatureViewError, TransformationError, VersionWarning
-from hops.registry import Registry
+from hops.registry import Registry, Taken
+from hops.table import Table
 from hops.transformation import TransformationFunction
 from hops.udf import TransformationStatistics, udf
 from rest_standin import Standin
@@ -144,6 +148,137 @@ class TestViews:
 
         with pytest.raises(FeatureViewError, match="in the registry, "):
             connect().get_feature_view("fraud", 1)
+
+    def test_a_view_that_cannot_be_read_is_deleted_by_name(self, server, connect):
+        connection = connect()
+        fv = create(connection, 1)
+        fv.create_training_data()
+        root = connection.registry.path
+        server.reply(cases.schema.to_json() | {"primaryKey": ["user_id"]})
+        with pytest.raises(FeatureViewError):
+            connect().get_feature_view("fraud", 1)
+
+        hops.FeatureView.clean(connect(), "fraud", 1)
+
+        assert os.listdir(f"{root}/training_data") == []
+        assert connect().get_feature_view("fraud", 1) is None
+        assert create(connect(), 1).get_training_datasets() == []
+        hops.FeatureView.clean(connect(), "fraud", 7)
+        with pytest.raises(TypeError, match="takes the connection"):
+            hops.FeatureView.clean(1, "fraud", 1)
+
+
+class TestAlteredTable:
+    """A view whose schema came from the server, and a table that was altered
+    or created again since."""
+
+    SAVED = replace(cases.schema, table_id=12, schema_version=1)
+
+    def saved(self, connect, features=("case_id", "amount", "is_fraud")):
+        table = Table(self.SAVED, event_time="ts")
+        return connect().create_feature_view(
+            "fraud", table.select(list(features)), 1, labels=["is_fraud"]
+        )
+
+    def now(self, change, **more):
+        definition = self.SAVED.to_json()
+        definition["columns"] = change([dict(column) for column in definition["columns"]])
+        return definition | {"schemaVersion": 2} | more
+
+    def test_an_added_column_changes_nothing_and_is_there(self, server, connect):
+        self.saved(connect)
+        added = {"name": "channel", "type": {"kind": "integer", "bits": 32}, "nullable": True}
+        server.reply(self.now(lambda columns: [*columns, added]))
+
+        again = connect().get_feature_view("fraud", 1)
+
+        [table] = again.query.tables
+        assert table.schema.schema_version == 2 and table.schema.has_column("channel")
+        assert [feature.name for feature in again.features] == ["case_id", "amount", "is_fraud"]
+
+    def test_a_table_created_again_as_it_was(self, server, connect):
+        self.saved(connect)
+        server.reply(self.now(lambda columns: columns, tableId=40, schemaVersion=1))
+
+        [table] = connect().get_feature_view("fraud", 1).query.tables
+
+        assert table.schema.table_id == 40
+
+    def test_a_column_of_another_type_is_refused(self, server, connect):
+        self.saved(connect)
+
+        def retyped(columns):
+            return [
+                dict(column, type={"kind": "string", "length": 20})
+                if column["name"] == "amount"
+                else column
+                for column in columns
+            ]
+
+        server.reply(self.now(retyped))
+
+        with pytest.raises(FeatureViewError, match="column 'amount' is .* saved as"):
+            connect().get_feature_view("fraud", 1)
+
+    def test_a_column_that_is_gone_matters_when_the_view_reads_it(self, server, connect):
+        self.saved(connect)
+
+        def without(name):
+            return lambda columns: [column for column in columns if column["name"] != name]
+
+        server.reply(self.now(without("reviewer")))
+        assert connect().get_feature_view("fraud", 1).version == 1
+        server.reply(self.now(without("amount")))
+        with pytest.raises(FeatureViewError, match=r"shop\.chargebacks\.amount"):
+            connect().get_feature_view("fraud", 1)
+
+
+class TestClaims:
+    """Programs that make one version of a view at once, and one that died
+    while making it."""
+
+    def test_a_version_that_was_taken_and_never_published(self, server, connect):
+        connection = connect()
+        assert connection.registry.claim_view("fraud", 1) == 1
+
+        assert connection.get_feature_view("fraud", 1) is None
+        assert create(connection, 1).version == 1
+        with pytest.raises(Taken, match="version 1, exists already"):
+            create(connection, 1)
+
+    def test_get_or_create_of_two_programs_gives_one_view(self, server, connect, monkeypatch):
+        connection = connect()
+        publish = Registry.publish_view
+
+        def late(self, name, version, document):
+            monkeypatch.setattr(Registry, "publish_view", publish)
+            create(connect(), 1, description="of the other program")
+            publish(self, name, version, document)
+
+        monkeypatch.setattr(Registry, "publish_view", late)
+        answer(server)
+        fv = connection.get_or_create_feature_view(
+            "fraud", query(), 1, description="mine", labels=["is_fraud"]
+        )
+
+        assert fv.description == "of the other program"
+        assert connection.registry.read_view("fraud", 1)["description"] == "of the other program"
+
+    def test_a_file_system_without_links(self, connect, monkeypatch):
+        def no_link(source, target):
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        monkeypatch.setattr(os, "link", no_link)
+        connection = connect()
+        assert create(connection, 1).version == 1
+        with pytest.raises(Taken):
+            create(connection, 1)
+        first = connection.create_transformation_function(doubled, 1)
+        first.save()
+        with pytest.raises(TransformationError, match="exists already"):
+            connection.create_transformation_function(doubled, 1).save()
+        views = os.listdir(f"{connection.registry.path}/feature_views/fraud/1")
+        assert views == ["view.json"]
 
     @pytest.mark.parametrize("name", ["../fraud", "a/b", "", "1st", "x" * 64])
     def test_a_name_is_no_path(self, connect, name):

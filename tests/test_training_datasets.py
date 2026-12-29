@@ -128,6 +128,30 @@ class TestTimeSplits:
         with pytest.raises(ValueError, match="Invalid split input"):
             arrow(view().train_validation_test_split, train_end=hour(3))
 
+    def test_a_part_does_not_start_before_the_one_before_it_ends(self):
+        with pytest.raises(ValueError, match="`test_start` is before `train_end`"):
+            arrow(view().train_test_split, train_end=hour(20), test_start=hour(10))
+        with pytest.raises(ValueError, match="`validation_start` is before `train_end`"):
+            arrow(
+                view().train_validation_test_split,
+                train_end=hour(20),
+                validation_start=hour(10),
+                validation_end=hour(30),
+            )
+        with pytest.raises(ValueError, match="`test_start` is before `validation_end`"):
+            arrow(
+                view().train_validation_test_split,
+                train_end=hour(10),
+                validation_end=hour(30),
+                test_start=hour(20),
+            )
+        # A gap between the parts is what the times say, and stays.
+        x_train, x_test, *_ = arrow(
+            view().train_test_split, train_end=hour(10), test_start=hour(20)
+        )
+        assert sorted(ids(x_train)) == list(range(1, 10))
+        assert sorted(ids(x_test)) == list(range(20, 40))
+
 
 class TestExtras:
     def test_keys_event_times_and_helpers_are_added_after_the_features(self):

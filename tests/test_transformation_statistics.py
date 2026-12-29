@@ -189,6 +189,18 @@ class TestComputeStatistics:
         assert above["exact_num_distinct_values"] == MAX_DISTINCT_VALUES + 1
         assert "unique_values" not in above
 
+    def test_the_most_frequent_values_are_kept_above_the_limit(self):
+        values = [str(n) for n in range(MAX_DISTINCT_VALUES + 5)] + ["7", "7", "9"]
+
+        histogram = compute_statistics(pa.array(values))["histogram"]
+
+        assert len(histogram) == MAX_DISTINCT_VALUES
+        assert [(item["value"], item["count"]) for item in histogram[:3]] == [
+            ("7", 3),
+            ("9", 2),
+            ("0", 1),
+        ]
+
     def test_chunks_and_dictionaries(self):
         chunked = pa.chunked_array([pa.array(["a", "b"]), pa.array(["a", None])])
         encoded = pa.array(["a", "b", "a", None]).dictionary_encode()

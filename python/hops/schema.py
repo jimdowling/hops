@@ -325,28 +325,44 @@ class TableSchema:
             out["schemaVersion"] = self.schema_version
         return out
 
+    def is_before(self, current: TableSchema) -> bool:
+        """Whether this schema was read from a server before the table became
+        what `current` says: it was altered or created again since."""
+        return (
+            self.table_id is not None
+            and current.table_id is not None
+            and (self.table_id, self.schema_version) != (current.table_id, current.schema_version)
+        )
+
     def check_declared(self, declared: TableSchema) -> list[str]:
         """What a declared schema says differently from this one, the server's.
         A declared schema may name fewer columns; those it names must agree in
-        kind, and the primary key must be the same. A schema that was itself
-        read from a server, as one kept with a saved feature view is, must also
-        be of this table as it is now: the same table id and schema version."""
+        kind, and the primary key must be the same.
+
+        A schema that was itself read from a server, as one kept with a saved
+        feature view is, has every type in full. Of a table that was altered
+        or created again since (`is_before`), each column it names must still
+        have that type. One that is gone is no difference here: whether it is
+        missed depends on what reads the table."""
         differences: list[str] = []
-        if declared.table_id is not None and self.table_id is not None:
-            now = f"it is table {self.table_id} at version {self.schema_version}"
-            if declared.table_id != self.table_id:
-                differences.append(f"{now}, not table {declared.table_id}")
-            elif declared.schema_version != self.schema_version:
-                differences.append(f"{now}, not at version {declared.schema_version}")
+        saved = declared.is_before(self)
         if declared.primary_key != self.primary_key:
             differences.append(
                 f"primary key is {list(self.primary_key)}, declared as {list(declared.primary_key)}"
             )
         for column in declared.columns:
             if not self.has_column(column.name):
-                differences.append(f"no column {column.name!r}")
+                if not saved:
+                    differences.append(f"no column {column.name!r}")
                 continue
             actual = self.column(column.name).type
+            if saved:
+                if actual != column.type:
+                    differences.append(
+                        f"column {column.name!r} is {actual.to_json()}, saved as "
+                        f"{column.type.to_json()}"
+                    )
+                continue
             # MySQL keeps a boolean as a one-byte integer; the declaration says what it means.
             same = actual.kind == column.type.kind or (
                 column.type.kind == "boolean" and actual.kind == "integer" and actual.bits == 8

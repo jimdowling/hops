@@ -60,6 +60,31 @@ def write_document(path: str, document: Mapping[str, Any]) -> None:
         raise
 
 
+# What a link fails with on a file system that has none.
+_NO_LINKS = (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+
+
+def publish_document(path: str, document: Mapping[str, Any]) -> None:
+    """Writes the JSON of `document` to `path`, whole or not at all, unless a
+    file is there: then raises FileExistsError and leaves it. On a file system
+    without links two programs that publish at once can both succeed, and the
+    file is that of one of them."""
+    temporary = f"{path}.{uuid.uuid4().hex}.tmp"
+    write_document(temporary, document)
+    try:
+        # A link, unlike a rename, does not replace a file.
+        os.link(temporary, path)
+    except OSError as error:
+        if error.errno not in _NO_LINKS:
+            raise
+        if os.path.exists(path):
+            raise FileExistsError(path) from None
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
 def _read(path: str) -> dict[str, Any] | None:
     try:
         with open(path, encoding="utf-8") as file:
@@ -84,6 +109,10 @@ def check_version(version: Any) -> int:
             f"{version!r} is no version: a version is a whole number from 1 on"
         )
     return version
+
+
+class Taken(errors.FeatureViewError):
+    """The version of a feature view is that of a view in the registry."""
 
 
 class Registry:
@@ -126,24 +155,39 @@ class Registry:
             yield
 
     def claim_view(self, name: str, version: int | None) -> int:
-        """Takes a version of a view, the next one for None. Raises
-        `hops.errors.FeatureViewError` for one that is taken."""
+        """Takes a version of a view to publish with `publish_view`, the next
+        one for None. Raises `Taken` for the version of a view that is
+        published. One that a program took and never published can be taken
+        again."""
         directory = self._directory(VIEWS, name)
         os.makedirs(directory, exist_ok=True)
         if version is not None:
-            check_version(version)
+            os.makedirs(self.view_directory(name, version), exist_ok=True)
+            if self.read_view(name, version) is not None:
+                raise self._taken(name, version)
+            return version
         while True:
-            number = version or max(self._versions(directory), default=0) + 1
-            try:
+            number = max(self._versions(directory), default=0) + 1
+            with contextlib.suppress(FileExistsError):
                 os.mkdir(os.path.join(directory, str(number)))
-            except FileExistsError:
-                if version is None:
-                    continue
-                raise errors.FeatureViewError(
-                    f"feature view {name}, version {version}, exists already in "
-                    f"{self.view_directory(name, version)}"
-                ) from None
-            return number
+                return number
+
+    def _taken(self, name: str, version: int) -> Taken:
+        return Taken(
+            f"feature view {name}, version {version}, exists already in "
+            f"{self.view_directory(name, version)}"
+        )
+
+    def publish_view(self, name: str, version: int, document: Mapping[str, Any]) -> None:
+        """Writes the document of a new view. Raises `Taken` when another
+        program published that version first."""
+        directory = self.view_directory(name, version)
+        # Again: a program whose view failed gives its version back.
+        os.makedirs(directory, exist_ok=True)
+        try:
+            publish_document(os.path.join(directory, VIEW_FILE), document)
+        except FileExistsError:
+            raise self._taken(name, version) from None
 
     def release_view(self, name: str, version: int) -> None:
         """Gives a taken version back, when nothing was written to it."""
@@ -243,20 +287,14 @@ class Registry:
             check_version(version)
         while True:
             number = version or max([first - 1, *self._versions(directory)]) + 1
-            path = os.path.join(directory, f"{number}.json")
-            temporary = os.path.join(directory, f"{uuid.uuid4().hex}.tmp")
-            write_document(temporary, document)
             try:
-                # A link, unlike a rename, does not replace a file.
-                os.link(temporary, path)
+                publish_document(os.path.join(directory, f"{number}.json"), document)
             except FileExistsError:
                 if version is None:
                     continue
                 raise errors.TransformationError(
                     f"transformation function {name}, version {version}, exists already"
                 ) from None
-            finally:
-                os.unlink(temporary)
             return number
 
     def read_functions(self, name: str) -> dict[int, dict[str, Any]]:
