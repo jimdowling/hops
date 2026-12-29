@@ -337,6 +337,24 @@ impl<'a> Reader<'a> {
 }
 
 /// The value of a JSON text, as every other reply is read.
+/// A field of the reply `text` as the cell that `convert::decode` gives for its value.
+pub fn cell(text: &str, field: Field) -> Result<Cell, String> {
+    let part = |place: &Range<u32>| &text[place.start as usize..place.end as usize];
+    let time = |place: &Range<u32>| {
+        convert::parse_datetime(part(place))
+            .ok_or_else(|| format!("{:?} is not a date and time", part(place)))
+    };
+    Ok(match field {
+        Field::Null => Cell::Null,
+        Field::Int(value) => Cell::Int(value),
+        Field::Float(value) => Cell::Float(value),
+        Field::Text(place) => Cell::Text(part(&place).to_string()),
+        Field::Datetime(place) => Cell::Datetime(time(&place)?),
+        Field::Timestamp(place) => Cell::Timestamp(time(&place)?),
+        Field::Cell(cell) => cell,
+    })
+}
+
 fn decoded(kind: Option<&Kind>, text: &str) -> Option<Field> {
     convert::decode(kind, serde_json::from_str(text).ok()?)
         .ok()
@@ -349,18 +367,16 @@ mod tests {
     use crate::convert::{Column, rows};
 
     fn cell(text: &str, field: &Field) -> Cell {
-        let part = |place: &Range<u32>| &text[place.start as usize..place.end as usize];
-        match field {
-            Field::Null => Cell::Null,
-            Field::Int(value) => Cell::Int(*value),
-            Field::Float(value) => Cell::Float(*value),
-            Field::Text(place) => Cell::Text(part(place).to_string()),
-            Field::Datetime(place) => Cell::Datetime(convert::parse_datetime(part(place)).unwrap()),
-            Field::Timestamp(place) => {
-                Cell::Timestamp(convert::parse_datetime(part(place)).unwrap())
-            }
-            Field::Cell(cell) => cell.clone(),
-        }
+        let field = match field {
+            Field::Null => Field::Null,
+            Field::Int(value) => Field::Int(*value),
+            Field::Float(value) => Field::Float(*value),
+            Field::Text(place) => Field::Text(place.clone()),
+            Field::Datetime(place) => Field::Datetime(place.clone()),
+            Field::Timestamp(place) => Field::Timestamp(place.clone()),
+            Field::Cell(cell) => Field::Cell(cell.clone()),
+        };
+        super::cell(text, field).unwrap()
     }
 
     fn none(_: &str) -> Option<&'static Kind> {

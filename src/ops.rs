@@ -194,6 +194,56 @@ pub enum Found {
     Cells(Vec<Option<Cells>>),
 }
 
+/// The rows of the replies to one read as a RecordBatch of `columns`: a row per key or per row
+/// of the result, all null for a key without a row.
+pub fn found_batch(
+    found: Vec<Found>,
+    columns: &[(String, Option<Kind>)],
+) -> Result<RecordBatch, Error> {
+    let count = found
+        .iter()
+        .map(|found| match found {
+            Found::Quick(_, rows) => rows.found.len(),
+            Found::Cells(rows) => rows.len(),
+        })
+        .sum();
+    let mut gathered = convert::Gathered::new(columns, count);
+    for found in found {
+        match found {
+            Found::Cells(rows) => {
+                for row in rows {
+                    for (name, cell) in row.into_iter().flatten() {
+                        if let Some(place) = gathered.place(&name) {
+                            gathered.put(place, cell);
+                        }
+                    }
+                    gathered.end_row();
+                }
+            }
+            Found::Quick(text, rows) => {
+                let places: Vec<_> = rows.names.iter().map(|n| gathered.place(n)).collect();
+                let mut fields = rows.fields.into_iter();
+                for found in rows.found {
+                    if found {
+                        for ((place, name), field) in
+                            places.iter().zip(&rows.names).zip(fields.by_ref())
+                        {
+                            if let Some(place) = place {
+                                let cell = reply::cell(&text, field)
+                                    .map_err(|e| format!("column '{name}': {e}"))
+                                    .map_err(Error::Invalid)?;
+                                gathered.put(*place, cell);
+                            }
+                        }
+                    }
+                    gathered.end_row();
+                }
+            }
+        }
+    }
+    gathered.batch().map_err(Error::Invalid)
+}
+
 /// The rows of one batch as the bodies of the operations that address them.
 struct Operations {
     /// `{"method":"POST","relative-url":"db/table/operation","body":`
@@ -633,6 +683,25 @@ impl Client {
         let path = path(&table.database, &table.name, "scan")?;
         let reply = self.exchange(Method::Post, &path, body, timeout, false)?;
         Ok(parse::<Object<RowsReply>>(&reply)?.0.data)
+    }
+
+    /// As `scan`, with the values read for the kinds of the table's columns.
+    pub fn scan_rows(
+        &self,
+        table: &Table,
+        body: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<Found, Error> {
+        let path = path(&table.database, &table.name, "scan")?;
+        let text = text(self.exchange(Method::Post, &path, body, timeout, false)?)?;
+        if let Some(rows) = reply::data(&text, &|name| table.kind(name)) {
+            return Ok(Found::Quick(Arc::new(text), rows));
+        }
+        let rows = parse::<Object<RowsReply>>(text.as_bytes())?.0.data;
+        let rows = rows.into_iter().map(Some).collect();
+        convert::rows(rows, &table.columns)
+            .map(Found::Cells)
+            .map_err(Error::Invalid)
     }
 
     /// Runs one RonSQL statement, a SELECT, in `database` and returns its rows.
@@ -1530,6 +1599,107 @@ mod tests {
             requests[1].json(),
             json!({"operations": [operation(3)], "readColumns": [{"column": "note"}]})
         );
+    }
+
+    fn wide() -> Table {
+        let column = |name: &str, kind: Kind| Column {
+            name: name.to_string(),
+            kind,
+        };
+        let integer = |unsigned| Kind::Integer { bits: 64, unsigned };
+        Table::new(
+            "shop".to_string(),
+            "wide".to_string(),
+            vec![
+                column("id", integer(false)),
+                column("big", integer(true)),
+                column("ratio", Kind::Double),
+                column("small", Kind::Float),
+                column(
+                    "price",
+                    Kind::Decimal {
+                        precision: 10,
+                        scale: 2,
+                        unsigned: false,
+                    },
+                ),
+                column("note", Kind::Text),
+                column("at", Kind::Datetime),
+                column("seen", Kind::Timestamp),
+                column("day", Kind::Date),
+                column("flag", Kind::Boolean),
+            ],
+            vec!["id".to_string()],
+        )
+    }
+
+    const WIDE_ROWS: &str = r#"{"id": 1, "big": 18446744073709551615, "ratio": 0.1, "small": 1.5e3,
+        "price": "12.50", "note": "plain", "at": "2026-01-02 03:04:05.000006",
+        "seen": "2026-01-02 03:04:05", "day": "2026-01-02", "flag": 1},
+        {"id": 2, "big": null, "ratio": null, "small": null, "price": null, "note": "",
+        "at": null, "seen": null, "day": null, "flag": 0}"#;
+
+    #[test]
+    fn a_batch_from_the_rows_read_in_one_pass_is_that_of_the_other_reader() {
+        let table = wide();
+        let columns: Vec<(String, Option<Kind>)> = table
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), Some(column.kind.clone())))
+            .collect();
+        let text = format!(r#"{{"data": [{WIDE_ROWS}]}}"#);
+        let rows = parse::<Object<RowsReply>>(text.as_bytes()).unwrap().0.data;
+        let other = convert::batch(rows.into_iter().map(Some).collect(), &columns).unwrap();
+
+        let quick = reply::data(&text, &|name| table.kind(name)).expect("read in one pass");
+        let found = vec![Found::Quick(Arc::new(text.clone()), quick)];
+        assert_eq!(found_batch(found, &columns).unwrap(), other);
+
+        // A column that was not asked for is left out, and one that no row has is null.
+        let some = vec![
+            ("note".to_string(), Some(Kind::Text)),
+            ("absent".to_string(), Some(Kind::Double)),
+        ];
+        let quick = reply::data(&text, &|name| table.kind(name)).unwrap();
+        let found = vec![Found::Quick(Arc::new(text.clone()), quick)];
+        let rows = parse::<Object<RowsReply>>(text.as_bytes()).unwrap().0.data;
+        let other = convert::batch(rows.into_iter().map(Some).collect(), &some).unwrap();
+        assert_eq!(found_batch(found, &some).unwrap(), other);
+    }
+
+    #[test]
+    fn a_scan_reads_its_reply_in_one_pass_and_a_reply_with_an_escape_as_any() {
+        let table = wide();
+        let plain = format!(r#"{{"data": [{WIDE_ROWS}]}}"#);
+        let escaped = plain.replace("plain", r#"a \"quoted\" one"#);
+        let server = Server::start(vec![ok(&plain), ok(&escaped)]);
+        let client = server.client();
+        let columns = vec![
+            ("id".to_string(), table.kind("id").cloned()),
+            ("note".to_string(), table.kind("note").cloned()),
+            ("at".to_string(), table.kind("at").cloned()),
+        ];
+
+        let found = client.scan_rows(&table, b"{\"limit\":2}", None).unwrap();
+        assert!(matches!(found, Found::Quick(..)));
+        let first = found_batch(vec![found], &columns).unwrap();
+        let found = client.scan_rows(&table, b"{\"limit\":2}", None).unwrap();
+        assert!(matches!(found, Found::Cells(..)));
+        let second = found_batch(vec![found], &columns).unwrap();
+
+        assert_eq!((first.num_rows(), second.num_rows()), (2, 2));
+        assert_eq!(first.column(0), second.column(0));
+        assert_eq!(first.column(2), second.column(2));
+        let notes = |batch: &RecordBatch| {
+            let notes = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (notes.value(0).to_string(), notes.value(1).to_string())
+        };
+        assert_eq!(notes(&first), ("plain".to_string(), String::new()));
+        assert_eq!(notes(&second).0, "a \"quoted\" one");
     }
 
     #[test]

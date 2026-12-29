@@ -28,7 +28,7 @@ use serde_json::Value;
 use crate::client::{Client, Options};
 use crate::convert::{self, Cell, Cells, Column, Kind, Row};
 use crate::ops::{self, Found, Read, Write};
-use crate::reply::Field;
+use crate::reply::{self, Field};
 
 /// What the server takes in one request by default (`MaxHttpReqSize`).
 const REQUEST_BYTES: usize = 1024 * 1024;
@@ -365,14 +365,15 @@ impl PyClient {
                     columns: columns.as_deref(),
                 })
                 .collect();
+            let rows = self.client.batch_read_rows(&reads, timeout)?;
             if !arrow {
-                let rows = self.client.batch_read_rows(&reads, timeout)?;
                 return Ok(rows.into_iter().map(Output::Found).collect());
             }
-            let rows = self.client.batch_read(&reads, timeout)?;
             rows.into_iter()
                 .zip(&parts)
-                .map(|(rows, (table, _, columns))| output(rows, table, columns.as_deref(), arrow))
+                .map(|(found, (table, _, columns))| {
+                    found_batch(found, &table_columns(table, columns.as_deref()))
+                })
                 .collect::<Result<Vec<_>, _>>()
         })?;
         let list = PyList::empty(py);
@@ -426,9 +427,11 @@ impl PyClient {
         let table = Arc::clone(&table.get().table);
         let timeout = seconds(timeout)?;
         let found = run(py, || {
-            let rows = self.client.scan(&table, body.as_bytes(), timeout)?;
-            let rows = rows.into_iter().map(Some).collect();
-            output(rows, &table, columns.as_deref(), arrow)
+            let found = self.client.scan_rows(&table, body.as_bytes(), timeout)?;
+            if !arrow {
+                return Ok(Output::Found(vec![found]));
+            }
+            found_batch(vec![found], &table_columns(&table, columns.as_deref()))
         })?;
         py_output(py, found)
     }
@@ -455,26 +458,32 @@ impl PyClient {
             .collect::<PyResult<Vec<_>>>()?;
         let timeout = seconds(timeout)?;
         let found = run(py, || {
+            let found = self.client.ronsql_rows(database, query, &types, timeout)?;
             if !arrow {
-                let found = self.client.ronsql_rows(database, query, &types, timeout)?;
                 return Ok(Output::Found(vec![found]));
             }
-            let rows = self.client.ronsql(database, query, timeout)?;
             // A result names its columns only in its rows; without rows, the given types do.
-            let columns: Vec<(String, Option<Kind>)> = match rows.first() {
-                Some(row) => row
-                    .keys()
-                    .map(|name| (name.clone(), kind_of(&types, name)))
-                    .collect(),
-                None => types
+            let named: Vec<&String> = match &found {
+                Found::Quick(_, rows) => rows.names.iter().collect(),
+                Found::Cells(rows) => rows
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|row| row.iter().map(|(name, _)| name).collect())
+                    .unwrap_or_default(),
+            };
+            let columns: Vec<(String, Option<Kind>)> = if named.is_empty() {
+                types
                     .iter()
                     .map(|column| (column.name.clone(), Some(column.kind.clone())))
-                    .collect(),
+                    .collect()
+            } else {
+                named
+                    .into_iter()
+                    .map(|name| (name.clone(), kind_of(&types, name)))
+                    .collect()
             };
-            let rows = rows.into_iter().map(Some).collect();
-            convert::batch(rows, &columns)
-                .map(Output::Batch)
-                .map_err(ops::Error::Invalid)
+            found_batch(vec![found], &columns)
         })?;
         py_output(py, found)
     }
@@ -484,19 +493,9 @@ fn kind_of(columns: &[Column], name: &str) -> Option<Kind> {
     convert::kind_of(columns, name).cloned()
 }
 
-/// Rows of `table` as cells, or as a RecordBatch of `columns`, by default all of the table's.
-fn output(
-    rows: Vec<Option<Row>>,
-    table: &ops::Table,
-    columns: Option<&[String]>,
-    arrow: bool,
-) -> Result<Output, ops::Error> {
-    if !arrow {
-        return convert::rows(rows, &table.columns)
-            .map(Output::Rows)
-            .map_err(ops::Error::Invalid);
-    }
-    let columns: Vec<(String, Option<Kind>)> = match columns {
+/// `columns` of `table` with their kinds, by default all of the table's.
+fn table_columns(table: &ops::Table, columns: Option<&[String]>) -> Vec<(String, Option<Kind>)> {
+    match columns {
         Some(names) => names
             .iter()
             .map(|name| (name.clone(), table.kind(name).cloned()))
@@ -506,10 +505,14 @@ fn output(
             .iter()
             .map(|column| (column.name.clone(), Some(column.kind.clone())))
             .collect(),
-    };
-    convert::batch(rows, &columns)
-        .map(Output::Batch)
-        .map_err(ops::Error::Invalid)
+    }
+}
+
+fn found_batch(
+    found: Vec<Found>,
+    columns: &[(String, Option<Kind>)],
+) -> Result<Output, ops::Error> {
+    ops::found_batch(found, columns).map(Output::Batch)
 }
 
 fn py_output<'py>(py: Python<'py>, output: Output) -> PyResult<Bound<'py, PyAny>> {

@@ -1027,44 +1027,89 @@ pub fn batch(
     rows: Vec<Option<Row>>,
     columns: &[(String, Option<Kind>)],
 ) -> Result<RecordBatch, String> {
-    let count = rows.len();
-    let mut cells: Vec<Vec<Cell>> = columns.iter().map(|_| Vec::with_capacity(count)).collect();
-    let places: HashMap<&str, usize> = columns
-        .iter()
-        .enumerate()
-        .map(|(index, (name, _))| (name.as_str(), index))
-        .collect();
-    for (at, row) in rows.into_iter().enumerate() {
+    let mut gathered = Gathered::new(columns, rows.len());
+    for row in rows {
         for (name, value) in row.into_iter().flatten() {
-            let Some(&index) = places.get(name.as_str()) else {
+            let Some(place) = gathered.place(&name) else {
                 continue;
             };
-            if cells[index].len() == at {
-                let cell = decode(columns[index].1.as_ref(), value)
+            if gathered.lacks(place) {
+                let cell = decode(columns[place].1.as_ref(), value)
                     .map_err(|e| format!("column '{name}': {e}"))?;
-                cells[index].push(cell);
+                gathered.put(place, cell);
             }
         }
-        for column in &mut cells {
-            if column.len() == at {
+        gathered.end_row();
+    }
+    gathered.batch()
+}
+
+/// The cells of the columns of a `batch`, gathered row by row.
+pub struct Gathered<'c> {
+    columns: &'c [(String, Option<Kind>)],
+    places: HashMap<&'c str, usize>,
+    cells: Vec<Vec<Cell>>,
+    rows: usize,
+}
+
+impl<'c> Gathered<'c> {
+    /// For about `rows` rows.
+    pub fn new(columns: &'c [(String, Option<Kind>)], rows: usize) -> Self {
+        Gathered {
+            columns,
+            places: columns
+                .iter()
+                .enumerate()
+                .map(|(index, (name, _))| (name.as_str(), index))
+                .collect(),
+            cells: columns.iter().map(|_| Vec::with_capacity(rows)).collect(),
+            rows: 0,
+        }
+    }
+
+    /// Where the column `name` is, `None` for one that is not gathered.
+    pub fn place(&self, name: &str) -> Option<usize> {
+        self.places.get(name).copied()
+    }
+
+    /// Whether the row that is gathered has no cell at `place` yet.
+    pub fn lacks(&self, place: usize) -> bool {
+        self.cells[place].len() == self.rows
+    }
+
+    /// A cell of the row that is gathered. A second one for a column is left out.
+    pub fn put(&mut self, place: usize, cell: Cell) {
+        if self.lacks(place) {
+            self.cells[place].push(cell);
+        }
+    }
+
+    /// Ends a row: the columns it gave no cell for are null in it.
+    pub fn end_row(&mut self) {
+        for column in &mut self.cells {
+            if column.len() == self.rows {
                 column.push(Cell::Null);
             }
         }
+        self.rows += 1;
     }
-    let mut fields = Vec::with_capacity(columns.len());
-    let mut arrays = Vec::with_capacity(columns.len());
-    for ((name, kind), cells) in columns.iter().zip(cells) {
-        let in_column = |error: String| format!("column '{name}': {error}");
-        let data_type = match kind {
-            Some(kind) => kind.arrow_type(),
-            None => inferred(&cells).map_err(in_column)?,
-        };
-        arrays.push(array(&data_type, cells).map_err(in_column)?);
-        fields.push(Field::new(name, data_type, true));
+
+    pub fn batch(self) -> Result<RecordBatch, String> {
+        let mut fields = Vec::with_capacity(self.columns.len());
+        let mut arrays = Vec::with_capacity(self.columns.len());
+        for ((name, kind), cells) in self.columns.iter().zip(self.cells) {
+            let in_column = |error: String| format!("column '{name}': {error}");
+            let data_type = match kind {
+                Some(kind) => kind.arrow_type(),
+                None => inferred(&cells).map_err(in_column)?,
+            };
+            arrays.push(array(&data_type, cells).map_err(in_column)?);
+            fields.push(Field::new(name, data_type, true));
+        }
+        let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
+        RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), arrays, &options)
+            .map_err(|error| error.to_string())
     }
-    let options = RecordBatchOptions::new().with_row_count(Some(count));
-    RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), arrays, &options)
-        .map_err(|error| error.to_string())
 }
 
 /// The Arrow type of a column read without a kind.
