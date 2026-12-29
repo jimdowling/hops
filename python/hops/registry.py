@@ -20,13 +20,18 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import json
 import os
 import re
 import uuid
 from collections.abc import Iterator, Mapping
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    # Windows: as on a file system without locks, nothing is held.
+    fcntl = None  # type: ignore[assignment]
 
 from hops import errors
 
@@ -72,6 +77,15 @@ def check_name(name: Any) -> str:
     return name
 
 
+def check_version(version: Any) -> int:
+    """A version becomes part of a path, so it is a number and nothing else."""
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise errors.FeatureViewError(
+            f"{version!r} is no version: a version is a whole number from 1 on"
+        )
+    return version
+
+
 class Registry:
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = os.path.abspath(os.fspath(path))
@@ -92,7 +106,7 @@ class Registry:
     # Feature views.
 
     def view_directory(self, name: str, version: int) -> str:
-        return os.path.join(self._directory(VIEWS, name), str(version))
+        return os.path.join(self._directory(VIEWS, name), str(check_version(version)))
 
     @contextlib.contextmanager
     def locked(self, name: str, version: int) -> Iterator[None]:
@@ -102,12 +116,13 @@ class Registry:
         stays. On a file system without locks nothing is held."""
         directory = self._directory(VIEWS, name)
         os.makedirs(directory, exist_ok=True)
-        with open(os.path.join(directory, f".{version}.lock"), "a") as file:
-            try:
-                fcntl.flock(file, fcntl.LOCK_EX)
-            except OSError as error:
-                if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.ENOLCK):
-                    raise
+        with open(os.path.join(directory, f".{check_version(version)}.lock"), "a") as file:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(file, fcntl.LOCK_EX)
+                except OSError as error:
+                    if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.ENOLCK):
+                        raise
             yield
 
     def claim_view(self, name: str, version: int | None) -> int:
@@ -115,6 +130,8 @@ class Registry:
         `hops.errors.FeatureViewError` for one that is taken."""
         directory = self._directory(VIEWS, name)
         os.makedirs(directory, exist_ok=True)
+        if version is not None:
+            check_version(version)
         while True:
             number = version or max(self._versions(directory), default=0) + 1
             try:
@@ -179,7 +196,8 @@ class Registry:
         self, name: str, version: int, number: int, document: Mapping[str, Any]
     ) -> None:
         write_document(
-            os.path.join(self._training_datasets(name, version), f"{number}.json"), document
+            os.path.join(self._training_datasets(name, version), f"{check_version(number)}.json"),
+            document,
         )
 
     def read_training_datasets(self, name: str, version: int) -> dict[int, dict[str, Any]]:
@@ -197,12 +215,21 @@ class Registry:
     def delete_training_dataset(self, name: str, version: int, number: int) -> None:
         """Empties the document of a version, so that its number stays taken."""
         with contextlib.suppress(FileNotFoundError):
-            os.truncate(os.path.join(self._training_datasets(name, version), f"{number}.json"), 0)
+            os.truncate(
+                os.path.join(
+                    self._training_datasets(name, version), f"{check_version(number)}.json"
+                ),
+                0,
+            )
 
     def forget_training_dataset(self, name: str, version: int, number: int) -> None:
         """Gives back the number of a version that was not made."""
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(os.path.join(self._training_datasets(name, version), f"{number}.json"))
+            os.unlink(
+                os.path.join(
+                    self._training_datasets(name, version), f"{check_version(number)}.json"
+                )
+            )
 
     # Transformation functions.
 
@@ -212,6 +239,8 @@ class Registry:
         """Keeps a function under the version given, or the next one from `first`."""
         directory = self._directory(FUNCTIONS, name)
         os.makedirs(directory, exist_ok=True)
+        if version is not None:
+            check_version(version)
         while True:
             number = version or max([first - 1, *self._versions(directory)]) + 1
             path = os.path.join(directory, f"{number}.json")
@@ -247,4 +276,6 @@ class Registry:
 
     def delete_function(self, name: str, version: int) -> None:
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(os.path.join(self._directory(FUNCTIONS, name), f"{version}.json"))
+            os.unlink(
+                os.path.join(self._directory(FUNCTIONS, name), f"{check_version(version)}.json")
+            )

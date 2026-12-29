@@ -1729,4 +1729,31 @@ class TestPandasInputs:
         functions.apply_table(pa.table({"count": pa.array([1, 2], pa.int32())}))
         functions.apply_rows([{"count": 1}, {"count": None}])
 
-        assert CALLS == ["Int32", "int32", "int32", "Int32"]
+        assert CALLS == ["Int64", "int64", "int64", "Int64"]
+
+    def test_a_table_and_a_vector_compute_in_the_same_width(self):
+        @udf(float)
+        def ratio(x, y):
+            return (x - y) / y
+
+        @udf(float)
+        def below(f):
+            return f - 16777217.0
+
+        functions = Transformations(
+            {"x": "int", "y": "int", "f": "float"}, transformation_functions=[ratio, below]
+        )
+        row = {"x": 2_000_000_000, "y": -2_000_000_000, "f": 16777216.0}
+        table = functions.apply_table(
+            pa.table(
+                {
+                    "x": pa.array([row["x"]], pa.int32()),
+                    "y": pa.array([row["y"]], pa.int32()),
+                    "f": pa.array([row["f"]], pa.float32()),
+                }
+            )
+        )
+        [vector] = functions.apply_rows([row])
+        assert (vector["ratio_x_y_"], vector["below_f_"]) == (-2.0, -1.0)
+        assert table.column("ratio_x_y_").to_pylist() == [-2.0]
+        assert table.column("below_f_").to_pylist() == [-1.0]

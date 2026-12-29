@@ -46,6 +46,8 @@ def standard_scaler(
     # Online, the feature is a single value: a missing one gives NaN, as it does offline.
     if feature is None:
         return float("nan")
+    # As doubles in a table and in a vector alike, as in min_max_scaler.
+    feature = feature.astype("float64") if isinstance(feature, pd.Series) else float(feature)
     mean = statistics.feature.mean
     stddev = statistics.feature.std_dev
     if pd.isna(mean):

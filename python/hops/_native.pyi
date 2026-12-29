@@ -49,6 +49,9 @@ class Client:
         `batch_rows` rows and about `batch_bytes` bytes, and a row that alone makes a request
         above `max_request_bytes`, the server's `MaxHttpReqSize`, raises ValueError."""
 
+    def reopened(self) -> Client:
+        """A client with the same settings and no connection, for a forked child process."""
+
     def ping(self, timeout: float | None = None) -> None: ...
     def schema(self, database: str, table: str, timeout: float | None = None) -> str | None:
         """The table as the JSON text `TableSchema.from_json` reads, or None from a server

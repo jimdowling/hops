@@ -61,13 +61,17 @@ conn = hops.connect(
 )
 ```
 
-`hops.connect(host, user=None, password=None, database=None, *, port=4406, ca_file=None, verify=True, timeout=30.0, batch_size=256, registry=None, offline=None)` returns a `Connection`: a pool of connections to one REST server under one login, safe to share between threads.
+`hops.connect(host, user=None, password=None, database=None, *, port=4406, ca_file=None, verify=True, timeout=30.0, batch_size=256, pool_size=8, max_request_bytes=1048576, registry=None, offline=None)` returns a `Connection`: a pool of connections to one REST server under one login, safe to share between threads.
 Nothing is sent until the first operation: `conn.ping()` checks the address, and any table operation checks the login.
 `conn.close()` closes it, as does leaving a `with` block.
+A process started with `fork` gets connections of its own: those of its parent are not used in the child.
 
 - `database` is where a table given by name alone is looked for.
 - `timeout`, in seconds, bounds each request from connecting to the last byte of its reply.
 - `batch_size` is the most rows one request carries. A call with more rows is sent as several requests.
+- `pool_size` is how many idle connections are kept open, 8 at least. Give the number of threads that share the connection if that is more: a request beyond the pool opens a connection of its own, with its TLS handshake, and closes it again.
+- `max_request_bytes` is the largest request the server takes, its `REST.MaxHttpReqSize`. A row that needs more raises `ValueError` before it is sent.
+- `host` is a name or an address. The port goes in `port`.
 - `registry` is a directory that keeps feature views: see [Keeping views](#keeping-views).
 - `offline` says where the offline copies of the tables are: see [Offline](#offline).
 
@@ -328,12 +332,12 @@ Requests raise the classes below, all subclasses of `hops.RonDBError`, which car
 | `hops.ConflictError` | A row to insert exists already (409). |
 | `hops.NotFoundError` | A row to update or delete does not exist, or a table or a column does not (404). |
 | `hops.UnavailableError` | The server cannot be reached or cannot serve the request now, a read got no answer in time, or too many logins failed (429, 503, 504). Trying again later is safe. |
-| `hops.UnknownOutcomeError` | A write was sent and no answer came back, or its answer cannot be read. |
-| `hops.RonDBError` | Any other failure the server reports. |
+| `hops.UnknownOutcomeError` | A write was sent and no answer came back, its answer cannot be read, or the answer is a 502 or 504 of a gateway in front of the server. |
+| `hops.RonDBError` | Any other failure the server reports, and a server certificate that is not accepted. |
 
 For rows that were missing in an `update` or a `delete` of several rows, the error's `failed` lists `(position, status)` of each such row, counted from the first row of the call.
 A row that exists fails its `insert` request as a whole, with an empty `failed`.
-A read that cannot connect is tried three times, a write once.
+A read that cannot connect is tried three times, a write once. A certificate that is not accepted is not tried again.
 
 **`UnknownOutcomeError`** means the write may or may not have been applied.
 The library never sends it again.
@@ -375,7 +379,7 @@ LIMIT 10
 
 - `table.select(features)` selects columns by name. `select_all()`, `select_except(features)` and `select_features()` (every column that is neither a key nor the event time) select by rule.
 - A column is `table.amount`, `table["amount"]` or `table.get_feature("amount")`. The attribute form works for a name that is not an attribute of the table: a column called `name` is `table["name"]`.
-- Comparing a feature gives a filter: `==`, `!=`, `<`, `<=`, `>`, `>=`, `isin(values)` and `like(pattern)`. `feature == None` is IS NULL. Filters combine with `&` and `|`, in parentheses, and a second `filter` call adds to the first.
+- Comparing a feature gives a filter: `==`, `!=`, `<`, `<=`, `>`, `>=`, `isin(values)` and `like(pattern)`. `feature == None` is IS NULL. Filters combine with `&` and `|`, in parentheses (Python's `and`, `or`, `not` and a chained comparison such as `1 < f < 3` raise `TypeError`), and a second `filter` call adds to the first.
 - A filter value is checked against the type of its column when the query is resolved, and printed from the checked value.
 - `limit(n)` belongs to the outermost query and is part of the offline statement.
 

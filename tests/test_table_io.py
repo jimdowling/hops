@@ -510,7 +510,7 @@ def test_a_table_declared_without_a_connection_cannot_read_or_write():
 def test_a_later_request_that_fails_is_not_an_error_that_says_try_again(server):
     table = orders(server, batch_rows=1)
     rows = [{"id": 1, "total": 1}, {"id": 2, "total": 2}]
-    for status in (503, 429, 504):
+    for status in (503, 429):
         server.written(200)
         server.reply("busy", status)
         with pytest.raises(hops.RonDBError) as raised:
@@ -522,6 +522,12 @@ def test_a_later_request_that_fails_is_not_an_error_that_says_try_again(server):
     server.reply("busy", 503)
     with pytest.raises(hops.UnavailableError):
         table.upsert(rows)
+    # A gateway's answer says nothing about what the server did with the request.
+    server.written(200)
+    server.reply("gateway", 504)
+    with pytest.raises(hops.UnknownOutcomeError) as raised:
+        table.upsert(rows)
+    assert "the 1 rows before it were sent and answered" in raised.value.message
 
 
 def test_a_reply_without_one_result_per_row_has_an_unknown_outcome(server):

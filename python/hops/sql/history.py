@@ -925,7 +925,7 @@ def windowed_timeline(
     attach = [f"{column(AGGREGATED, SEQUENCE)} = {column(SPINE, SEQUENCE)}"]
     for at in keys:
         mine, theirs = column(AGGREGATED, f"{ENTITY}{at}"), column(SPINE, f"{ENTITY}{at}")
-        attach.append(f"({mine} = {theirs} OR {mine} IS NULL AND {theirs} IS NULL)")
+        attach.append(dialect.same(mine, theirs))
     outer = [
         named(column(SPINE, f"{PAYLOAD}{at}"), name)
         for at, (_, name) in enumerate(payload)

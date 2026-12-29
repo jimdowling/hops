@@ -1508,6 +1508,13 @@ def _run_pandas(
         # Ported from arrow_udf._to_pandas. Beside a missing value pandas
         # holds integers as float64, which is exact up to 2**53 only and not
         # the type a vector without one gets, and booleans as objects.
+        # A vector gives a function Python numbers, which pandas holds in 64 bits: a table
+        # gives it the same, or a sum that fits there would wrap here.
+        kind = values.type
+        if pa.types.is_integer(kind) and kind.bit_width < 64:
+            values = values.cast(pa.int64())
+        elif pa.types.is_floating(kind) and kind.bit_width < 64:
+            values = values.cast(pa.float64())
         kind = values.type
         if values.null_count and (pa.types.is_integer(kind) or pa.types.is_boolean(kind)):
             return values.to_pandas(types_mapper=nullable).rename(name)

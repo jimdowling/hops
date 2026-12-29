@@ -161,3 +161,19 @@ class TestLogic:
         assert restored.to_dict() == logic.to_dict()
         assert restored.get_right_filter_or_logic().type == Logic.OR
         assert restored.get_left_filter_or_logic().value == Decimal("0.5")
+
+
+def test_a_filter_is_neither_true_nor_false():
+    table = hops.Table.declare(
+        "shop", "tx", {"id": "bigint", "amount": "double", "cat": "int"}, ["id"]
+    )
+    for broken in (
+        lambda: (table.amount > 100) and (table.cat == 1),
+        lambda: (table.amount > 100) or (table.cat == 1),
+        lambda: 1 < table.cat < 3,
+        lambda: bool(table.cat == 1),
+        lambda: ((table.amount > 100) & (table.cat == 1)) and (table.cat == 2),
+    ):
+        with pytest.raises(TypeError, match="neither true nor false"):
+            broken()
+    assert ((table.amount > 100) & (table.cat == 1)).type == "AND"

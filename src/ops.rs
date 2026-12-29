@@ -12,6 +12,7 @@
 //! left out of its row, which gives a new row the column's default and leaves a stored row's
 //! column as it is. A caller for whom that is not what a null means asks for an error instead.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::client::{Client, Failure, Method};
-use crate::convert::{self, Cells, Column, Encoder, Object, Row, json_string};
+use crate::convert::{self, Cells, Column, Encoder, Kind, Object, Row, json_string};
 use crate::reply::{self, KindOf};
 
 /// Further attempts of a read that could not connect.
@@ -44,6 +45,9 @@ pub enum Error {
     Unavailable(String),
     /// A write was sent and no usable reply came: it may or may not have been applied.
     UnknownOutcome(String),
+    /// The server's certificate was not accepted. Nothing was sent, and the same call fails
+    /// the same way until the certificate or the client's configuration changes.
+    NotTrusted(String),
     /// A write failed with a status that means "try again later", but rows of the call are
     /// written or may be, so it cannot be sent again as it is. `failed` as in `Status`.
     Partial {
@@ -70,19 +74,45 @@ pub struct Table {
     pub name: String,
     pub columns: Vec<Column>,
     pub primary_key: Vec<String>,
+    /// Where each column is in `columns`: a read looks every column up by name, twice.
+    places: HashMap<String, usize>,
 }
 
 impl Table {
+    pub fn new(
+        database: String,
+        name: String,
+        columns: Vec<Column>,
+        primary_key: Vec<String>,
+    ) -> Table {
+        let mut places = HashMap::with_capacity(columns.len());
+        for (at, column) in columns.iter().enumerate() {
+            places.entry(column.name.clone()).or_insert(at);
+        }
+        Table {
+            database,
+            name,
+            columns,
+            primary_key,
+            places,
+        }
+    }
+
     fn column(&self, name: &str) -> Result<&Column, Error> {
-        self.columns
-            .iter()
-            .find(|column| column.name == name)
+        self.places
+            .get(name)
+            .map(|at| &self.columns[*at])
             .ok_or_else(|| {
                 Error::Invalid(format!(
                     "{}.{} has no column '{name}'",
                     self.database, self.name
                 ))
             })
+    }
+
+    /// The kind of a column, None for a name the table does not have.
+    pub fn kind(&self, name: &str) -> Option<&Kind> {
+        self.places.get(name).map(|at| &self.columns[*at].kind)
     }
 
     /// `database/table/operation`, the address of an operation inside a batch request.
@@ -497,7 +527,7 @@ impl Client {
     ) -> Result<Vec<Vec<Found>>, Error> {
         let kinds: Vec<_> = parts
             .iter()
-            .map(|part| |name: &str| convert::kind_of(&part.table.columns, name))
+            .map(|part| |name: &str| part.table.kind(name))
             .collect();
         let mut found: Vec<Vec<Found>> = parts.iter().map(|_| Vec::new()).collect();
         let mut misfit = None;
@@ -787,6 +817,12 @@ impl Client {
                 Err(Failure::NotConnected(reason)) => {
                     format!("cannot connect to {}: {reason}", self.base)
                 }
+                Err(Failure::NotTrusted(reason)) => {
+                    return Err(Error::NotTrusted(format!(
+                        "the certificate of {} was not accepted: {reason}",
+                        self.base
+                    )));
+                }
                 Err(Failure::NoReply(reason)) if write => {
                     return Err(Error::UnknownOutcome(format!(
                         "no answer to a write; it may or may not have been applied: {reason}"
@@ -794,6 +830,14 @@ impl Client {
                 }
                 Err(Failure::NoReply(reason)) => format!("no answer from {}: {reason}", self.base),
                 Err(Failure::Interrupted) => return Err(Error::Interrupted { write }),
+                // An answer of a gateway in front of the server, which did not get the
+                // server's own in time or at all. The server may have written.
+                Err(Failure::Status(status @ (502 | 504), _)) if write => {
+                    return Err(Error::UnknownOutcome(format!(
+                        "the answer to a write was {status}, from a gateway and not from the \
+                         server; it may or may not have been applied"
+                    )));
+                }
                 Err(Failure::Status(status, body)) => {
                     return Err(Error::Status {
                         status,
@@ -999,16 +1043,16 @@ mod tests {
             bits: 32,
             unsigned: false,
         };
-        Table {
-            database: "shop".to_string(),
-            name: "orders".to_string(),
-            columns: vec![
+        Table::new(
+            "shop".to_string(),
+            "orders".to_string(),
+            vec![
                 column("id", int.clone()),
                 column("total", int),
                 column("note", Kind::Text),
             ],
-            primary_key: vec!["id".to_string()],
-        }
+            vec!["id".to_string()],
+        )
     }
 
     fn key() -> Vec<String> {
@@ -1263,6 +1307,38 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::Unavailable(_)), "{error:?}");
         assert!(started.elapsed() < RETRY_PAUSE);
+    }
+
+    #[test]
+    fn a_gateways_answer_to_a_write_is_an_unknown_outcome() {
+        let rows = batch(vec![("id", ids(0..1)), ("total", ids(0..1))]);
+        let write = |status: u16| {
+            let server = Server::start(vec![Reply::Status(status, "<html>".to_string())]);
+            server
+                .client()
+                .write(&orders(), Write::Insert, &rows, &key(), false, None)
+                .unwrap_err()
+        };
+        for status in [502, 504] {
+            let error = write(status);
+            assert!(
+                matches!(error, Error::UnknownOutcome(_)),
+                "{status}: {error:?}"
+            );
+        }
+        // The server's own way to say that it wrote nothing.
+        let error = write(503);
+        assert!(
+            matches!(error, Error::Status { status: 503, .. }),
+            "{error:?}"
+        );
+        // A read changes nothing, whatever became of it.
+        let server = Server::start(vec![Reply::Status(504, String::new())]);
+        let error = server.client().ping(None).unwrap_err();
+        assert!(
+            matches!(error, Error::Status { status: 504, .. }),
+            "{error:?}"
+        );
     }
 
     #[test]

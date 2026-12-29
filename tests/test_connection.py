@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import datetime as dt
+import os
 import subprocess
 import sys
+import warnings
 from decimal import Decimal
 
 import pyarrow as pa
@@ -48,8 +50,15 @@ def test_connecting_sends_nothing_and_checks_what_it_is_given():
             hops.connect(*arguments)
     with pytest.raises(ValueError, match="batch_size"):
         hops.connect("db.example", "app", "secret", batch_size=0)
+    with pytest.raises(ValueError, match="max_request_bytes"):
+        hops.connect("db.example", "app", "secret", max_request_bytes=100)
     with pytest.raises(FileNotFoundError):
         hops.connect("db.example", "app", "secret", ca_file="/no/such/ca.pem")
+    for host in ("db.example:4406", "https://db.example", "db.example/0.1.0"):
+        with pytest.raises(ValueError, match="the port goes in `port`"):
+            hops.connect(host, "app", "secret")
+    for host in ("::1", "[::1]", "2001:db8::7", "10.0.0.7", "db.example"):
+        hops.connect(host, "app", "secret")
 
 
 def test_a_ca_file_holds_certificates(tmp_path):
@@ -76,6 +85,40 @@ def test_ping_and_close(server):
     with server.connection() as connection:
         connection.ping()
     assert (server.requests[0].method, server.requests[0].path) == ("GET", "/0.1.0/ping")
+    with pytest.raises(RuntimeError, match="closed"):
+        connection.ping()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="the platform has no fork")
+def test_a_forked_child_gets_connections_of_its_own(server):
+    server.reply()
+    server.reply()
+    connection = server.connection()
+    connection.ping()
+    parents = connection._client
+    with warnings.catch_warnings():
+        # Python warns of a fork with the stand-in's thread running.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        child = os.fork()
+    if child == 0:
+        # Whatever happens, the child ends here and not in pytest.
+        code = 4
+        try:
+            replaced = connection._client is not parents
+            connection.ping()
+            code = 0 if replaced else 3
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert connection._client is parents
+    assert [request.path for request in server.requests] == ["/0.1.0/ping"] * 2
+
+
+def test_a_closed_connection_stays_closed_in_a_child(server):
+    connection = server.connection()
+    connection.close()
+    connection._reopen()
     with pytest.raises(RuntimeError, match="closed"):
         connection.ping()
 

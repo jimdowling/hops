@@ -150,6 +150,16 @@ class TestViews:
         with pytest.raises(FeatureViewError):
             connect().get_feature_view(name, 1)
 
+    @pytest.mark.parametrize("version", ["../../elsewhere", "1", "1/..", 0, -1, 1.0, True])
+    def test_a_version_is_a_number_and_no_path(self, connect, tmp_path, version):
+        connection = connect()
+        with pytest.raises(FeatureViewError, match="is no version"):
+            connection.get_feature_view("fraud", version)
+        with pytest.raises(FeatureViewError, match="is no version"):
+            connection.registry.delete_function("scaler", version)
+        with pytest.raises(FeatureViewError, match="is no version"):
+            connection.registry.write_training_dataset("fraud", 1, version, {})
+
     def test_a_connection_without_a_registry_says_what_it_needs(self, server):
         connection = server.connection()
         for call in (

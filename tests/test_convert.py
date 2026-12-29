@@ -413,7 +413,6 @@ def test_an_append_is_addressed_by_the_key_it_is_given(server):
         (409, hops.ConflictError),
         (429, hops.UnavailableError),
         (503, hops.UnavailableError),
-        (504, hops.UnavailableError),
         (500, hops.RonDBError),
         (400, hops.RonDBError),
     ],
@@ -425,6 +424,18 @@ def test_statuses_map_to_errors(server, status, error):
     assert type(raised.value) is error
     assert (raised.value.status, raised.value.message) == (status, "why")
     assert raised.value.failed == []
+
+
+@pytest.mark.parametrize("status", [502, 504])
+def test_a_gateways_answer_to_a_write_is_an_unknown_outcome(server, status):
+    server.reply("<html>gateway</html>", status)
+    with pytest.raises(hops.UnknownOutcomeError, match="may or may not have been applied"):
+        server.client().write(TABLE, "update", batch(id=[1], n=[1]))
+    # The server itself answers 504 to a statement that ran too long: nothing to undo.
+    server.reply("too slow", 504)
+    with pytest.raises(hops.UnavailableError) as raised:
+        server.client().ronsql("shop", "select 1")
+    assert raised.value.status == 504
 
 
 def test_a_json_error_body_gives_its_message(server):

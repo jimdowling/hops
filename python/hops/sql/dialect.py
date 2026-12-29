@@ -82,6 +82,11 @@ class Dialect:
         """`expression` under `alias`, which is already quoted or bare."""
         return f"{expression} AS {alias}" if self.alias_as else f"{expression} {alias}"
 
+    def same(self, left: str, right: str) -> str:
+        """Equal, or both NULL. The operator and not `=` with `OR ... IS NULL`:
+        an engine joins by hash on the one and tests the other row by row."""
+        return f"{left} IS NOT DISTINCT FROM {right}" if self._duckdb else f"{left} <=> {right}"
+
     def like(self, expression: str, pattern: str) -> str:
         """`pattern` is a string literal. Every engine is told that a backslash
         escapes in the pattern; Spark reads a backslash in a literal as an

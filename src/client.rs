@@ -17,7 +17,7 @@ use ureq::http::Uri;
 use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+    Buffers, ConnectionDetails, Connector, NextTimeout, RustlsConnector, TcpConnector, Transport,
 };
 
 /// Largest reply read, in bytes. A reply is held in memory whole.
@@ -25,6 +25,23 @@ const REPLY_LIMIT: u64 = 1 << 30;
 
 /// How long a wait for input lasts before the interrupt check is asked again.
 const INTERRUPT_CHECK: Duration = Duration::from_millis(100);
+
+/// How long an unused connection is kept: under the 60 seconds after which the server closes
+/// one (`REST.IdleConnectionTimeoutS`).
+const IDLE_AGE: Duration = Duration::from_secs(50);
+
+/// Output up to this size waits for the next piece or for the wait for the reply.
+const HOLD_LIMIT: usize = 4096;
+
+/// What the socket's timeouts are rounded up to, for a write and for a read. The time that is
+/// left of a deadline differs from one call to the next, and each new value would be a system
+/// call. A read waits in slices of `INTERRUPT_CHECK`, so its step is that.
+const WRITE_STEP: Duration = Duration::from_secs(1);
+const READ_STEP: Duration = INTERRUPT_CHECK;
+
+/// A connection that carried a reply this recently is taken to be open without asking: it
+/// covers the question ureq asks when a reply is read, and a connection that is used at once.
+const RECENTLY: Duration = Duration::from_millis(2);
 
 const CA_AS_SERVER: &str = ": the server's own certificate is a CA certificate, as a self-signed \
     one from `openssl req -x509` is by default. Give the server a leaf certificate, one with \
@@ -34,6 +51,9 @@ const CA_AS_SERVER: &str = ": the server's own certificate is a CA certificate, 
 pub enum Failure {
     /// No connection was made, so nothing was sent.
     NotConnected(String),
+    /// The server's certificate was not accepted, so nothing was sent. Another try ends the
+    /// same way.
+    NotTrusted(String),
     /// The request was sent, or partly sent, and no complete reply was read.
     NoReply(String),
     /// The interrupt check said to stop waiting.
@@ -72,6 +92,8 @@ pub struct Options<'a> {
 
 pub struct Client {
     agent: ureq::Agent,
+    config: Config,
+    interrupted: fn() -> bool,
     pub(crate) base: String,
     authorization: Option<String>,
     pub(crate) timeout: Duration,
@@ -125,15 +147,16 @@ impl Client {
             .proxy(None)
             .max_idle_connections_per_host(max_idle)
             .max_idle_connections(max_idle)
+            .max_idle_age(IDLE_AGE)
+            // The usual deadline is the agent's: a request with a configuration of its own
+            // makes its connection with a new TLS configuration, which resumes no session.
+            .timeout_global(Some(options.timeout))
             .tls_config(tls.build())
             .build();
-        let connecting = Connecting {
-            connector: DefaultConnector::new(),
-            resolver: DefaultResolver::default(),
-            interrupted: options.interrupted,
-        };
         Ok(Client {
-            agent: ureq::Agent::with_parts(config, connecting, OnConnect),
+            agent: agent(&config, options.interrupted),
+            config,
+            interrupted: options.interrupted,
             base: base_url.trim_end_matches('/').to_string(),
             authorization,
             timeout: options.timeout,
@@ -141,6 +164,23 @@ impl Client {
             batch_bytes: options.batch_bytes,
             request_bytes: options.request_bytes,
         })
+    }
+
+    /// The same client without a connection. For a child process after a fork: the
+    /// connections of this one are the parent's, and two processes on one TLS connection
+    /// break it for both.
+    pub fn reopened(&self) -> Client {
+        Client {
+            agent: agent(&self.config, self.interrupted),
+            config: self.config.clone(),
+            interrupted: self.interrupted,
+            base: self.base.clone(),
+            authorization: self.authorization.clone(),
+            timeout: self.timeout,
+            batch_rows: self.batch_rows,
+            batch_bytes: self.batch_bytes,
+            request_bytes: self.request_bytes,
+        }
     }
 
     /// Sends one request and returns the body of a 200 reply. `path` starts with a slash and
@@ -190,8 +230,27 @@ impl Client {
         if let Some(authorization) = &self.authorization {
             request = request.header("Authorization", authorization);
         }
+        if deadline == self.timeout {
+            return request;
+        }
         request.config().timeout_global(Some(deadline)).build()
     }
+}
+
+fn agent(config: &Config, interrupted: fn() -> bool) -> ureq::Agent {
+    // ureq's own chain without its proxies, which the configuration turns off, and with the
+    // socket's timeouts rounded under TLS: the TLS layer works out what is left of a deadline
+    // again for every read and write.
+    let connector =
+        ().chain(TcpConnector::default())
+            .chain(Pacing)
+            .chain(RustlsConnector::default());
+    let connecting = Connecting {
+        connector,
+        resolver: DefaultResolver::default(),
+        interrupted,
+    };
+    ureq::Agent::with_parts(config.clone(), connecting, OnConnect)
 }
 
 /// Whether what is sent to `base_url` is encrypted, or does not leave this machine.
@@ -213,6 +272,9 @@ fn failure(error: ureq::Error) -> Failure {
         ureq::Error::Other(inner) if inner.is::<NotConnected>() => {
             Failure::NotConnected(inner.to_string())
         }
+        ureq::Error::Other(inner) if inner.is::<NotTrusted>() => {
+            Failure::NotTrusted(inner.to_string())
+        }
         ureq::Error::Other(inner) if inner.is::<Interrupted>() => Failure::Interrupted,
         // The address could not be used at all.
         ureq::Error::BadUri(_) | ureq::Error::Http(_) => Failure::NotConnected(error.to_string()),
@@ -231,6 +293,18 @@ impl fmt::Display for NotConnected {
 }
 
 impl std::error::Error for NotConnected {}
+
+/// The TLS library's refusal of the server's certificate.
+#[derive(Debug)]
+struct NotTrusted(String);
+
+impl fmt::Display for NotTrusted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotTrusted {}
 
 #[derive(Debug)]
 struct Interrupted;
@@ -267,13 +341,13 @@ impl Resolver for OnConnect {
 /// ureq calls it only for a new connection, and it returns once TCP and TLS are set up. Every
 /// error from here therefore means that no byte of the request left, and is marked so.
 #[derive(Debug)]
-struct Connecting {
-    connector: DefaultConnector,
+struct Connecting<C> {
+    connector: C,
     resolver: DefaultResolver,
     interrupted: fn() -> bool,
 }
 
-impl Connector<()> for Connecting {
+impl<C: Connector<()>> Connector<()> for Connecting<C> {
     type Out = Box<dyn Transport>;
 
     fn connect(
@@ -302,8 +376,10 @@ impl Connector<()> for Connecting {
         match connected {
             Ok(transport) => Ok(transport.map(|inner| {
                 Box::new(Observed {
-                    inner,
+                    inner: Box::new(inner),
                     interrupted: self.interrupted,
+                    held: Vec::new(),
+                    heard: None,
                 }) as Box<dyn Transport>
             })),
             Err(error) => {
@@ -312,17 +388,103 @@ impl Connector<()> for Connecting {
                 if reason.contains("CaUsedAsEndEntity") {
                     reason.push_str(CA_AS_SERVER);
                 }
+                // How the TLS library starts every refusal of a certificate.
+                if reason.contains("invalid peer certificate") {
+                    return Err(ureq::Error::Other(Box::new(NotTrusted(reason))));
+                }
                 Err(ureq::Error::Other(Box::new(NotConnected(reason))))
             }
         }
     }
 }
 
-/// A connection whose wait for input stops when `interrupted` says so.
+/// `timeout` with what is left rounded up to a multiple of `step`. A deadline that has passed
+/// stays passed.
+fn rounded(timeout: NextTimeout, step: Duration) -> NextTimeout {
+    if timeout.after.is_not_happening() || timeout.after.is_zero() {
+        return timeout;
+    }
+    let steps = timeout.after.as_nanos().div_ceil(step.as_nanos());
+    NextTimeout {
+        after: step
+            .saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX))
+            .into(),
+        ..timeout
+    }
+}
+
+/// Puts `Paced` around the connection that the connector before it made.
+#[derive(Debug)]
+struct Pacing;
+
+impl<In: Transport> Connector<In> for Pacing {
+    type Out = Paced<In>;
+
+    fn connect(
+        &self,
+        _details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(|inner| Paced { inner }))
+    }
+}
+
+/// A connection that is given rounded timeouts, so that it sets the socket's only when they
+/// change by a step.
+#[derive(Debug)]
+struct Paced<T> {
+    inner: T,
+}
+
+impl<T: Transport> Transport for Paced<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.inner
+            .transmit_output(amount, rounded(timeout.for_write(), WRITE_STEP))
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.inner
+            .await_input(rounded(timeout.for_read(), READ_STEP))
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+/// A connection whose wait for input stops when `interrupted` says so, and that spends no
+/// system call a request does not need.
 #[derive(Debug)]
 struct Observed {
     inner: Box<dyn Transport>,
     interrupted: fn() -> bool,
+    /// The head of a request, kept until its body or the wait for the reply. ureq hands over
+    /// the two one after the other, and each would be a TLS record and a packet of its own.
+    held: Vec<u8>,
+    /// When input last arrived.
+    heard: Option<Instant>,
+}
+
+impl Observed {
+    /// Sends what is held.
+    fn release(&mut self, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        while !self.held.is_empty() {
+            let output = self.inner.buffers().output();
+            let amount = self.held.len().min(output.len());
+            output[..amount].copy_from_slice(&self.held[..amount]);
+            self.held.drain(..amount);
+            self.inner.transmit_output(amount, timeout)?;
+        }
+        Ok(())
+    }
 }
 
 impl Transport for Observed {
@@ -331,12 +493,30 @@ impl Transport for Observed {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if self.held.is_empty() && amount <= HOLD_LIMIT {
+            let output = self.inner.buffers().output();
+            self.held.extend_from_slice(&output[..amount]);
+            return Ok(());
+        }
+        let held = self.held.len();
+        let output = self.inner.buffers().output();
+        if held + amount <= output.len() {
+            // Behind what is held, in one piece.
+            output.copy_within(..amount, held);
+            output[..held].copy_from_slice(&self.held);
+            self.held.clear();
+            return self.inner.transmit_output(held + amount, timeout);
+        }
+        let piece = output[..amount].to_vec();
+        self.release(timeout)?;
+        self.inner.buffers().output()[..amount].copy_from_slice(&piece);
         self.inner.transmit_output(amount, timeout)
     }
 
     /// Waits in slices of `INTERRUPT_CHECK`, asking `interrupted` between them. A read that
     /// times out leaves the connection as it was, so the next slice goes on with it.
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.release(timeout)?;
         let timeout = timeout.for_read();
         let deadline = (!timeout.after.is_not_happening()).then(|| Instant::now() + *timeout.after);
         loop {
@@ -354,12 +534,25 @@ impl Transport for Observed {
                         return Err(ureq::Error::Other(Box::new(Interrupted)));
                     }
                 }
-                other => return other,
+                other => {
+                    if matches!(other, Ok(true)) {
+                        self.heard = Some(Instant::now());
+                    }
+                    return other;
+                }
             }
         }
     }
 
+    /// ureq asks before and after every request, and the answer costs three system calls.
     fn is_open(&mut self) -> bool {
+        if !self.held.is_empty() {
+            // A request that was not sent whole: its connection carries no other.
+            return false;
+        }
+        if self.heard.is_some_and(|at| at.elapsed() < RECENTLY) {
+            return true;
+        }
         self.inner.is_open()
     }
 
@@ -504,13 +697,10 @@ pub(crate) mod testing {
         .unwrap()
     }
 
-    /// A port nothing listens on.
+    /// A port nothing listens on. Not one that was bound and given back: a server of a test
+    /// that runs at the same time can get that one.
     pub fn closed_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+        1
     }
 
     fn read_request(reader: &mut BufReader<std::net::TcpStream>) -> Option<Request> {
@@ -543,6 +733,8 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::testing::*;
@@ -604,6 +796,69 @@ mod tests {
         let reply = server.client().send(Method::Post, "/batch", b"{}", WAIT);
         assert!(matches!(reply, Err(Failure::Status(307, _))), "{reply:?}");
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_request_goes_out_in_one_piece() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let first = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut piece = vec![0; 65536];
+            // What the first read returns: with the head sent ahead of the body, the head.
+            let length = stream.read(&mut piece).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 Reply\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            String::from_utf8_lossy(&piece[..length]).into_owned()
+        });
+        let client = client_to(
+            &format!("http://127.0.0.1:{port}/0.1.0"),
+            WAIT,
+            256,
+            1 << 19,
+            || false,
+        );
+        let body = b"{\"operations\":[]}";
+        assert_eq!(
+            client.send(Method::Post, "/batch", body, WAIT).unwrap(),
+            b"{}"
+        );
+        let piece = first.join().unwrap();
+        assert!(
+            piece.starts_with("POST /0.1.0/batch HTTP/1.1\r\n"),
+            "{piece}"
+        );
+        assert!(piece.ends_with("\r\n\r\n{\"operations\":[]}"), "{piece}");
+    }
+
+    #[test]
+    fn a_request_without_a_body_and_a_large_one_arrive_whole() {
+        let large = format!("[{}]", "7,".repeat(200_000) + "7");
+        let server = Server::start(vec![ok("{}"), ok("{}"), ok("{}")]);
+        let client = server.client();
+        client.send(Method::Get, "/ping", b"", WAIT).unwrap();
+        client
+            .send(Method::Post, "/batch", large.as_bytes(), WAIT)
+            .unwrap();
+        client.send(Method::Post, "/batch", b"{}", WAIT).unwrap();
+        let requests = server.requests();
+        assert_eq!(requests[0].line, "GET /0.1.0/ping HTTP/1.1");
+        assert_eq!(requests[1].body, large);
+        assert_eq!(requests[2].body, "{}");
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_reopened_client_has_connections_of_its_own() {
+        let server = Server::start(vec![ok("{}"), ok("{}")]);
+        let client = server.client();
+        client.send(Method::Get, "/ping", b"", WAIT).unwrap();
+        let reopened = client.reopened();
+        // The server answers one connection at a time: the first has to end for the second.
+        drop(client);
+        reopened.send(Method::Get, "/ping", b"", WAIT).unwrap();
+        assert_eq!(server.connections.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -790,18 +1045,18 @@ mod tests {
         // No authority the library has built in issued it.
         let unknown = ping_over_tls("localhost", port, None, true);
         assert!(
-            matches!(unknown, Err(Failure::NotConnected(_))),
+            matches!(unknown, Err(Failure::NotTrusted(_))),
             "{unknown:?}"
         );
         // The certificate names localhost, not this address.
         let misnamed = ping_over_tls("127.0.0.1", port, Some(&pem), true);
         assert!(
-            matches!(misnamed, Err(Failure::NotConnected(_))),
+            matches!(misnamed, Err(Failure::NotTrusted(_))),
             "{misnamed:?}"
         );
         let (_, other) = tls_server(rcgen::IsCa::NoCa);
         let wrong = ping_over_tls("localhost", port, Some(&other), true);
-        assert!(matches!(wrong, Err(Failure::NotConnected(_))), "{wrong:?}");
+        assert!(matches!(wrong, Err(Failure::NotTrusted(_))), "{wrong:?}");
     }
 
     #[test]
@@ -814,7 +1069,7 @@ mod tests {
     fn a_ca_certificate_is_not_accepted_as_a_servers_own() {
         let (port, pem) = tls_server(rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained));
         match ping_over_tls("localhost", port, Some(&pem), true) {
-            Err(Failure::NotConnected(reason)) => {
+            Err(Failure::NotTrusted(reason)) => {
                 assert!(
                     reason.contains("Give the server a leaf certificate"),
                     "{reason}"

@@ -103,6 +103,8 @@ fn raise(py: Python<'_>, error: ops::Error) -> PyErr {
         }
         ops::Error::Unavailable(message) => ("UnavailableError", 0, message, Vec::new()),
         ops::Error::UnknownOutcome(message) => ("UnknownOutcomeError", 0, message, Vec::new()),
+        // Not an UnavailableError either: trying again changes nothing.
+        ops::Error::NotTrusted(message) => ("RonDBError", 0, message, Vec::new()),
         // Not an UnavailableError, which says that trying again is safe.
         ops::Error::Partial {
             status,
@@ -178,12 +180,7 @@ impl PyTable {
             .map(column)
             .collect::<PyResult<Vec<_>>>()?;
         Ok(PyTable {
-            table: Arc::new(ops::Table {
-                database,
-                name,
-                columns,
-                primary_key,
-            }),
+            table: Arc::new(ops::Table::new(database, name, columns, primary_key)),
         })
     }
 }
@@ -231,6 +228,13 @@ impl PyClient {
         };
         let client = Client::new(base_url, options).map_err(PyValueError::new_err)?;
         Ok(PyClient { client })
+    }
+
+    /// A client with the same settings and no connection, for a forked child process.
+    fn reopened(&self) -> PyClient {
+        PyClient {
+            client: self.client.reopened(),
+        }
     }
 
     /// Raises unless the server answers.
@@ -495,7 +499,7 @@ fn output(
     let columns: Vec<(String, Option<Kind>)> = match columns {
         Some(names) => names
             .iter()
-            .map(|name| (name.clone(), kind_of(&table.columns, name)))
+            .map(|name| (name.clone(), table.kind(name).cloned()))
             .collect(),
         None => table
             .columns
@@ -624,7 +628,7 @@ fn key_batch(table: &ops::Table, keys: &[Bound<'_, PyTuple>]) -> PyResult<Record
     let mut arrays: Vec<(&str, ArrayRef)> = Vec::with_capacity(table.primary_key.len());
     for (at, name) in table.primary_key.iter().enumerate() {
         let values = keys.iter().map(|key| key.get_item(at));
-        let array: ArrayRef = match convert::kind_of(&table.columns, name) {
+        let array: ArrayRef = match table.kind(name) {
             Some(Kind::Integer {
                 bits: 64,
                 unsigned: true,

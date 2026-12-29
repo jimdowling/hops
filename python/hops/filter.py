@@ -15,6 +15,11 @@ if TYPE_CHECKING:
 
 Tables = Mapping[tuple[str, str], "Table"]
 
+_NO_TRUTH = (
+    "a filter is neither true nor false: combine filters with & and |, each in brackets, and not "
+    "with `and`, `or`, `not` or a chained comparison such as 1 < feature < 3"
+)
+
 
 class Filter:
     """One condition on a feature.
@@ -95,6 +100,9 @@ class Filter:
     def __repr__(self) -> str:
         return f"Filter({self._feature!r}, {self._condition!r}, {self._value!r})"
 
+    def __bool__(self) -> bool:
+        raise TypeError(_NO_TRUTH)
+
 
 class Logic:
     """Two filters, or trees of them, combined with AND or OR; or one filter
@@ -152,6 +160,9 @@ class Logic:
 
     def get_right_filter_or_logic(self) -> Filter | Logic | None:
         return self._right_f if self._right_f is not None else self._right_l
+
+    def __bool__(self) -> bool:
+        raise TypeError(_NO_TRUTH)
 
     def __and__(self, other: Filter | Logic) -> Logic:
         if isinstance(other, Filter):

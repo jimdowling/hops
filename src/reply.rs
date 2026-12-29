@@ -172,7 +172,11 @@ impl<'a> Reader<'a> {
             .iter()
             .position(|byte| matches!(byte, b'"' | b'\\' | 0..0x20))?;
         self.at = start + length;
-        self.token(b'"')?;
+        // The closing quote itself: after white space a control character came first.
+        if self.bytes[self.at] != b'"' {
+            return None;
+        }
+        self.at += 1;
         Some(start..start + length)
     }
 
@@ -245,6 +249,21 @@ impl<'a> Reader<'a> {
             };
         }
         let start = self.at;
+        // An older server prints these for a FLOAT or DOUBLE that holds no number.
+        if matches!(kind, Some(Kind::Float | Kind::Double))
+            && matches!(
+                self.bytes.get(start..start + 2),
+                Some(b"na" | b"in" | b"-i" | b"-n")
+            )
+        {
+            let value = match self.scalar()? {
+                "nan" | "-nan" => f64::NAN,
+                "inf" => f64::INFINITY,
+                "-inf" => f64::NEG_INFINITY,
+                _ => return None,
+            };
+            return Some(Field::Float(value));
+        }
         if matches!(self.bytes.get(start), Some(b'-' | b'0'..=b'9')) {
             return self.number(kind);
         }
@@ -380,7 +399,7 @@ mod tests {
             "plain" "\u00e5\n" "null" "12.50" "nan" "2026-12-26" "2026-12-26T01:02:03" "AAE="
             "2026-12-26|01:02:03" "2026-12-26|01:02:03.5" "2026-12-26|01:02:03.500"
             "2026-12-26|01:02:03.123456" "2026-02-30|01:02:03" "0000-00-00|00:00:00" [1,2] {"a":1}
-            01 1. .5 +5 -  1e 1.5e+ nul truth inf 0x1 "a"b"#;
+            01 1. .5 +5 -  1e 1.5e+ nul truth 0x1 "a"b"#;
         let mut quick = 0;
         for kind in kinds.iter().map(Some).chain([None]) {
             let columns: Vec<Column> = kind
@@ -407,6 +426,35 @@ mod tests {
             }
         }
         assert!(quick > 200, "only {quick} values were read in one pass");
+    }
+
+    #[test]
+    fn what_an_older_server_prints_for_no_number_reads_as_a_float() {
+        for kind in [Kind::Double, Kind::Float] {
+            let columns = vec![Column {
+                name: "c".to_string(),
+                kind,
+            }];
+            let read = |value: &str| {
+                let text = format!(r#"{{"data": [{{"c": {value}, "d": 1}}]}}"#);
+                data(&text, &|name| convert::kind_of(&columns, name)).map(|rows| {
+                    match rows.fields[0] {
+                        Field::Float(value) => value,
+                        ref other => panic!("{value}: {other:?}"),
+                    }
+                })
+            };
+            assert!(read("nan").unwrap().is_nan());
+            assert!(read("-nan").unwrap().is_nan());
+            assert_eq!(read("inf"), Some(f64::INFINITY));
+            assert_eq!(read("-inf"), Some(f64::NEG_INFINITY));
+            for other in ["nano", "infinity", "-in", "-infx", "na"] {
+                assert_eq!(read(other), None, "{other}");
+            }
+        }
+        // Of another kind, or of none, it is left to the other reader, which refuses it.
+        assert!(data(r#"{"data": [{"c": nan}]}"#, &none).is_none());
+        assert!(data(r#"{"data": [{"c": inf}]}"#, &none).is_none());
     }
 
     #[test]
@@ -482,6 +530,8 @@ mod tests {
             r#"{"data":[{"a":1,"b":1},{"a":1}]}"#,
             r#"{"data":[{"a":1},{}]}"#,
             r#"{"data":[{"a":1},]}"#,
+            // A control character inside a string, with white space before the quote.
+            "{\"data\":[{\"a\":\"ab\n  \"}]}",
             r#"{"data":[{"a":1}],"rows":1}"#,
         ] {
             assert!(data(text, &none).is_none(), "{text}");

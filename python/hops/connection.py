@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import copy
 import importlib
+import ipaddress
 import json
 import os
 import uuid
 import warnings
+import weakref
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +41,19 @@ if TYPE_CHECKING:
 
 API_VERSION = "0.1.0"
 
+_open: weakref.WeakSet[Connection] = weakref.WeakSet()
+
+
+def _reopen_in_child() -> None:
+    for connection in list(_open):
+        connection._reopen()
+
+
+# A forked child has the parent's TLS connections, and two processes on one break it for
+# both. Windows has no fork.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reopen_in_child)
+
 
 def connect(
     host: str,
@@ -51,6 +66,8 @@ def connect(
     verify: bool = True,
     timeout: float = 30.0,
     batch_size: int = 256,
+    pool_size: int = 8,
+    max_request_bytes: int = 1024 * 1024,
     registry: str | os.PathLike[str] | None = None,
     offline: Offline | None = None,
 ) -> Connection:
@@ -71,6 +88,15 @@ def connect(
     `timeout`, in seconds, bounds each request from connecting to the last byte of its reply.
     A call with many rows is sent `batch_size` rows at a time.
 
+    `pool_size` is how many idle connections are kept open, 8 at least. Give the number of
+    threads that share the connection if that is more: a request beyond the pool opens a
+    connection of its own, with its TLS handshake, and closes it again. `max_request_bytes`
+    is the largest request the server takes, its `REST.MaxHttpReqSize`; a row that needs more
+    raises ValueError before it is sent.
+
+    A process started with `fork` gets connections of its own: those of its parent are not
+    used in the child.
+
     `registry` is a directory that keeps feature views, their training dataset versions and
     transformation functions, for programs that share it: `create_feature_view` saves to it and
     `get_feature_view` reads from it. Reading a view runs the code of its transformation
@@ -84,7 +110,17 @@ def connect(
     table operation to check the login.
     """
     connection = Connection(
-        host, user, password, database, port, ca_file, verify, timeout, batch_size
+        host,
+        user,
+        password,
+        database,
+        port,
+        ca_file,
+        verify,
+        timeout,
+        batch_size,
+        pool_size,
+        max_request_bytes,
     )
     connection.offline = offline
     if registry is not None:
@@ -111,6 +147,8 @@ class Connection:
         verify: bool,
         timeout: float,
         batch_size: int,
+        pool_size: int = 8,
+        max_request_bytes: int = 1024 * 1024,
     ):
         if not host:
             raise ValueError("host is empty")
@@ -120,6 +158,8 @@ class Connection:
             raise ValueError("user is empty" if not user else "a user without a password")
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
+        if max_request_bytes < 1024:
+            raise ValueError("max_request_bytes must be at least 1024")
         ca_pem = None
         if ca_file is not None:
             with open(ca_file, "rb") as file:
@@ -129,8 +169,16 @@ class Connection:
                 "the server's certificate is not verified: the login can go to another server",
                 stacklevel=3,
             )
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
+        if not host.startswith("["):
+            try:
+                ipaddress.IPv6Address(host)
+            except ValueError:
+                if ":" in host or "/" in host:
+                    raise ValueError(
+                        f"host is a name or an address, not {host!r}: the port goes in `port`"
+                    ) from None
+            else:
+                host = f"[{host}]"
         self.database = database
         self._batch_size = batch_size
         # Imported here so that the rest of the library works without the compiled extension.
@@ -143,11 +191,22 @@ class Connection:
             verify,
             float(timeout),
             batch_size,
+            # A batch request is closed at half of what the server takes.
+            max_request_bytes // 2,
+            # Not fewer than the threads of `hops.serving` and their caller.
+            max(int(pool_size), 8),
+            max_request_bytes,
         )
+        _open.add(self)
 
     def close(self) -> None:
         """Closes the connections. Operations raise RuntimeError afterwards."""
         self._client = None
+
+    def _reopen(self) -> None:
+        """Leaves the connections to the process they were made in."""
+        if self._client is not None:
+            self._client = self._client.reopened()
 
     def __enter__(self) -> Self:
         return self
