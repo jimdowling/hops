@@ -7,8 +7,7 @@
 Each cell is the 99th percentile of the latency in ms and, in brackets, the requests per
 second. The last column is the highest throughput of any level without an error. Levels
 that failed or had errors are listed below the table, whether `--levels` names them or not.
-A file with several thread layouts gets a row for each. A file that holds a level twice is
-refused."""
+A file that holds a level twice is refused."""
 
 from __future__ import annotations
 
@@ -24,21 +23,19 @@ Levels = dict[int, dict[str, Any]]
 Workloads = dict[str, Levels]
 
 
-def read(name: str) -> dict[str, Workloads]:
-    """The levels of a result file by system, which is the name of the file and the layout
-    if its lines have one, and by workload with its parameters. A workload that was not
+def read(name: str) -> Workloads:
+    """The levels of a result file by workload with its parameters. A workload that was not
     started has its failure as level 0. Raises ValueError for a level that is there twice."""
-    systems: dict[str, Workloads] = {}
+    workloads: Workloads = {}
     for line in (RESULTS / name).read_text(encoding="utf-8").splitlines():
         level = json.loads(line)
-        system = " ".join([name.removesuffix(".jsonl"), *filter(None, [level.get("layout")])])
         params = [f"{key}={value}" for key, value in level["params"].items()]
         workload = " ".join([level["workload"], *params])
-        levels = systems.setdefault(system, {}).setdefault(workload, {})
+        levels = workloads.setdefault(workload, {})
         if level["workers"] in levels:
             raise ValueError(f"{name} has {workload} with {level['workers']} clients twice")
         levels[level["workers"]] = level
-    return systems
+    return workloads
 
 
 def problem(level: dict[str, Any]) -> str | None:
@@ -68,10 +65,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     parser.add_argument("--workloads", help="with commas; all if not given")
     given = parser.parse_args(arguments)
     levels = [int(text) for text in given.levels.split(",")]
-    systems: dict[str, Workloads] = {}
     try:
-        for name in given.files:
-            systems |= read(name)
+        systems = {name.removesuffix(".jsonl"): read(name) for name in given.files}
     except ValueError as error:
         parser.error(str(error))
     # Of every file, in the order they are first seen.

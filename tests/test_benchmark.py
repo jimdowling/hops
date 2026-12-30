@@ -475,9 +475,9 @@ def test_a_fleet_measures_a_level_as_one(tmp_path):
     assert one["p50_ms"] <= one["p99_ms"] <= one["max_ms"]
 
 
-def report_line(workload, workers, rps=100.0, errors=0, **more):
+def report_line(workload, workers, rps=100.0, errors=0):
     line = {"workload": workload, "params": {}, "workers": workers, "errors": errors}
-    return line | {"rps": rps, "p99_ms": 2.0 if rps else None} | more
+    return line | {"rps": rps, "p99_ms": 2.0 if rps else None}
 
 
 def write_results(folder, name, *lines):
@@ -519,16 +519,9 @@ def test_the_report_shows_failed_levels_and_leaves_them_out_of_the_peak(results,
     ]
 
 
-def test_the_report_keeps_layouts_apart_and_refuses_a_level_measured_twice(results, capsys):
-    lines = [report_line("vector", 1, layout="a"), report_line("vector", 1, 200.0, layout="b")]
-    write_results(results, "layouts.jsonl", *lines)
-    write_results(results, "twice.jsonl", *lines, lines[0])
+def test_the_report_refuses_a_level_measured_twice(results, capsys):
+    write_results(results, "twice.jsonl", report_line("vector", 1), report_line("vector", 1))
 
-    assert report.main(["--levels", "1", "layouts.jsonl"]) == 0
-    assert capsys.readouterr().out.splitlines()[2:] == [
-        "| vector | layouts a | 2.0 (100) | 100 |",
-        "| vector | layouts b | 2.0 (200) | 200 |",
-    ]
     with pytest.raises(SystemExit):
         report.main(["twice.jsonl"])
     assert "twice.jsonl has vector with 1 clients twice" in capsys.readouterr().err
